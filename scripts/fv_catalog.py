@@ -102,8 +102,8 @@ def build_catalog(manifest: dict[str, Any], results: dict[str, Any] | None = Non
             "status": rr.get("status"),
             "status_reason": rr.get("status_reason"),
             "waveform_vcd": rr.get("waveform_vcd") or rr.get("vcd"),
-            "waveform_svg": rr.get("waveform_svg") or rr.get("svg"),
             "waveform_gtkw": rr.get("waveform_gtkw") or rr.get("gtkw"),
+            "waveform_signals_json": rr.get("waveform_signals_json") or rr.get("signals_json"),
             "bmc_log": ((rr.get("bmc") or {}).get("log")),
             "induction_log": ((rr.get("induction") or {}).get("log")),
         }
@@ -163,7 +163,7 @@ def render_markdown(catalog: dict[str, Any]) -> str:
         if p.get("status_reason"):
             lines.append(f"- **Status reason:** {p.get('status_reason')}")
         links = []
-        for k, label in (("waveform_vcd","VCD"), ("waveform_svg","SVG"), ("waveform_gtkw","GTKWave"), ("bmc_log","BMC log"), ("induction_log","Induction log")):
+        for k, label in (("waveform_vcd","VCD"), ("waveform_gtkw","GTKWave"), ("waveform_signals_json","Signals"), ("bmc_log","BMC log"), ("induction_log","Induction log")):
             if p.get(k):
                 links.append(f"{label}: `{p[k]}`")
         if links:

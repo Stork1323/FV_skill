@@ -1,7 +1,6 @@
 """Minimal waveform evidence for formal SVA runs.
 
 Generates:
-- per-property .svg waveform snapshot (human first-check)
 - per-property .vcd (always present; real trace if available, else synthetic)
 - per-property .gtkw and .signals.json for quick waveform debugging
 
@@ -87,53 +86,7 @@ def _parse_vcd(path: Path) -> dict[str, Any]:
     return {"max_t": max_t, "vars": vars_}
 
 
-def render_svg(vcd: dict[str, Any], title: str = "waveform", max_signals: int = 24) -> str:
-    vars_ = [v for v in vcd.get("vars", []) if v.get("timeline")]
-    vars_ = vars_[:max_signals]
-    max_t = max(1, int(vcd.get("max_t", 1)))
-    # layout
-    name_w = 260
-    col_w = 28
-    row_h = 28
-    pad = 10
-    width = name_w + (max_t + 1) * col_w + pad * 2
-    height = pad * 2 + 40 + len(vars_) * row_h
-    lines = [f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" font-family="monospace" font-size="12">']
-    lines.append(f'<rect x="0" y="0" width="{width}" height="{height}" fill="#fff"/>')
-    lines.append(f'<text x="{pad}" y="{pad+18}" font-size="14" font-weight="700">{_esc(title)}</text>')
-    # grid
-    top = pad + 35
-    for i in range(max_t + 1):
-        x = name_w + i * col_w
-        lines.append(f'<line x1="{x}" y1="{top-10}" x2="{x}" y2="{height-pad}" stroke="#eee"/>')
-        if i % 2 == 0:
-            lines.append(f'<text x="{x+2}" y="{top-14}" fill="#666" font-size="10">{i}</text>')
-    for r, v in enumerate(vars_):
-        y = top + r * row_h
-        lines.append(f'<text x="{pad}" y="{y+18}" fill="#111">{_esc(v["name"][-40:])}</text>')
-        tl = v["timeline"]
-        w = int(v.get("width", 1))
-        if w == 1:
-            # step line
-            pts = []
-            for i, val in enumerate(tl):
-                x = name_w + i * col_w
-                yv = y + (20 if str(val) in "0xXzZ" else 4)
-                pts.append(f"{x},{yv}")
-                x2 = name_w + (i + 1) * col_w
-                pts.append(f"{x2},{yv}")
-            lines.append(f'<polyline points="{" ".join(pts)}" fill="none" stroke="#0a7" stroke-width="2"/>')
-        else:
-            for i, val in enumerate(tl):
-                x = name_w + i * col_w
-                lines.append(f'<rect x="{x}" y="{y+2}" width="{col_w-1}" height="22" fill="#f5faff" stroke="#8ab"/>')
-                lines.append(f'<text x="{x+3}" y="{y+17}" fill="#135" font-size="10">{_esc(str(val)[:4])}</text>')
-    lines.append('</svg>')
-    return "\n".join(lines)
-
-
-def _esc(s: str) -> str:
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+# SVG snapshots were removed; VCD + GTKW are the waveform evidence/debug artifacts.
 
 
 def _synthetic_vcd(pid: str, status: str, prop: dict[str, Any],
@@ -491,7 +444,6 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
         candidates = _trace_candidates(prop, root, build)
         cand = candidates[0] if candidates else None
         entry = {"property": pid, "status": status, "kind": prop.get("kind"), "role": prop.get("role")}
-        out_svg = wave_dir / f"{pid}.svg"
         out_vcd = wave_dir / f"{pid}.vcd"
         out_gtkw = wave_dir / f"{pid}.gtkw"
         out_signals = wave_dir / f"{pid}.signals.json"
@@ -508,10 +460,8 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
             else:
                 write_text(out_vcd, _synthetic_vcd(pid, status, prop, manifest, contract))
                 entry["vcd_kind"] = "synthetic_no_trace"
-                entry["note"] = "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes both VCD and snapshot."
+                entry["note"] = "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes VCD and GTKW."
             vcd = _parse_vcd(out_vcd)
-            svg = render_svg(vcd, title=f"{pid} {status} ({entry.get('vcd_kind','vcd')})")
-            write_text(out_svg, svg)
             signals = _pick_relevant_vcd_signals(prop, vcd, manifest, contract)
             summary = _counterexample_summary(vcd, signals)
             _write_gtkw(out_gtkw, out_vcd, f"{pid} {status}", signals, vcd)
@@ -532,7 +482,6 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
             entry["evidence_class"] = evidence_class
             write_text(out_signals, json.dumps({"property": pid, "status": status, "trace_kind": trace_kind, "evidence_class": evidence_class, "signals": signals, "expr_signals": _expr_signals(prop), "counterexample_summary": summary}, indent=2) + "\n")
             entry["vcd"] = rel_to(root, out_vcd)
-            entry["svg"] = rel_to(root, out_svg)
             entry["gtkw"] = rel_to(root, out_gtkw)
             entry["signals_json"] = rel_to(root, out_signals)
             entry["signals_of_interest"] = signals
@@ -545,9 +494,6 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
                 if not out_vcd.exists():
                     write_text(out_vcd, _synthetic_vcd(pid, status, prop, manifest, contract))
                     entry["vcd"] = rel_to(root, out_vcd)
-                if not out_svg.exists():
-                    write_text(out_svg, f"<svg xmlns='http://www.w3.org/2000/svg' width='900' height='80'><text x='10' y='30'>{pid} {status}</text><text x='10' y='55'>waveform error: {exc}</text></svg>")
-                    entry["svg"] = rel_to(root, out_svg)
             except Exception:
                 pass
         artifacts.append(entry)

@@ -1,15 +1,15 @@
 ---
 name: formal-sva
-description: Turn a specification (spec.md alone, or Q3TUI spec artifacts) into traceable SVA, run formal verification with SymbiYosys, Yosys or a configured commercial tool, review the SVA/constraints, and keep a regression baseline. Use when asked to generate formal properties or SVA from a specification, formally verify an RTL design, check spec-to-RTL conformance, triage formal failures, or add formal regression.
+description: Turn a Hardware Description Specification (variable formats, with or without Q3TUI spec artifacts) into traceable SVA, run formal verification with Q3AFORMAL (default), SymbiYosys, Yosys or a configured commercial tool, review the SVA/constraints, and keep a regression baseline. Use when asked to generate formal properties or SVA from a specification, formally verify an RTL design, check spec-to-RTL conformance, triage formal failures, or add formal regression.
 ---
 
 # formal-sva
 
 Spec-traceable SVA generation, formal verification, SVA/constraint review and
-regression. The skill accepts a project that only has `spec.md` and RTL, or a
+regression. The skill accepts a project with a Hardware Description Specification and RTL, or a
 Q3TUI project with `structured_spec.json`. It extracts behavior into a
-reviewable requirement file first, and generates SVA and constraints only from
-that file.
+reviewable requirement file first, and can infer/generate SVA and constraints from
+features and requirements (and import spec-authored SVA when present).
 
 When writing or reviewing assertions, apply the [SVA writing rules](rules/30-sva.md).
 Use the contract fields for the trigger, sampling edge, reset and timing.
@@ -26,7 +26,7 @@ You do not need to name scripts, stages or report files in the request.
 
 1. **Nothing is invented.** Features and requirements come from the spec. Every
    requirement has a source line, a verbatim evidence quote and a disposition.
-   Every property cites a requirement and evidence checked against `spec.md`.
+   Every property cites a requirement and evidence checked against the Hardware Description Specification.
 2. **Extraction is reviewable before SVA exists.** The LLM fills
    `formal/spec/requirements.md`; deterministic scripts parse it into
    `requirements.json`, validate evidence and drive the bundle.
@@ -36,9 +36,9 @@ You do not need to name scripts, stages or report files in the request.
 4. **Deterministic scripts do the computable work.** Only the extraction file
    and the contract are authored by an LLM. Parsing, validation, rendering,
    proving, review, reporting and regression are stdlib Python.
-5. **Design-independent.** Contracts use only top-level ports, resolved integer
-   parameters and six portable functions. No internal hierarchy names and no raw
-   SVA temporal syntax.
+5. **Design-observable.** Contracts use observable design signals (top-level ports and, when needed,
+   internal state such as CSR/counter/FIFO/FSM that is observable/formalizable), resolved integer
+   parameters, and six portable functions. No raw SVA temporal syntax in contract expressions.
 6. **Honest status.** `PROVEN` is distinct from `BMC_PASS` (bounded, not a
    proof). `COVERED`, `ASSUMED`, `UNREACHABLE` and `VACUOUS` are also distinct.
 7. **SVA is reviewed after the run.** Vacuous assumptions, unreachable covers,
@@ -46,7 +46,7 @@ You do not need to name scripts, stages or report files in the request.
    are reported with an owner and an action.
 8. **The flow is ordered and human-gated.** `fv.py all` / `fv.py pipeline` runs
    `rules -> extract -> contract -> render -> run -> review -> regress` and
-   records input/output hashes in `formal/state/pipeline.json`. A blocking clarification question stops the pipeline before a contract is used. **Compulsory human gate:** generated SVA/properties MUST be human-reviewed before formal run/signoff. Generate/review `formal/reports/sva_catalog.md` (no results required) and record acceptance with `fv.py approve-sva --design ... --reviewer "<name>"`; the gate checks `formal/spec/sva_approval.json` (approved=true, reviewer, reviewed_at, sva_digest bound to contract+generated SVA). Stale approvals are rejected.
+   records input/output hashes in `formal/state/pipeline.json`. A blocking clarification question stops the pipeline before a contract is used. **Compulsory human gate:** generated SVA/properties MUST be human-reviewed before formal run/signoff. Generate/review `formal/reports/formal_contract.md` (human-readable contract) and `formal/reports/sva_catalog.md` (no results required), then record acceptance with `fv.py approve-sva --design ... --reviewer "<name>"`; the gate checks `formal/spec/sva_approval.json` (approved=true, reviewer, reviewed_at, sva_digest bound to contract+generated SVA). Stale approvals are rejected. Generated checker source is optional for review.
 9. **Rules are generated, not remembered.** `formal/rules/` is generated from
    this skill with SHA-256 hashes, checked at the start of every run, so every
    design sees the same policy.
@@ -54,9 +54,9 @@ You do not need to name scripts, stages or report files in the request.
     compared with the new run; a weaker status blocks the build. The baseline is
     never updated after a review error without an explicit exception.
 11. **Read-only spec/RTL.** The skill reads spec and RTL from their source paths; it does not copy them into the project. Provenance hashes record the exact inputs.
-12. **Spec SVA is compulsory.** Every SVA/assertion found in the spec becomes a `REQ-SVA-###` requirement and must map to a contract property with `spec_sva_id` and the same role. Features and text requirements complement the SVA; they do not replace or weaken it. Only a human-approved `formal/spec/spec_sva_waivers.json` may excuse an item.
+12. **Spec SVA import is supported.** If the specification contains SVA/assertions, extraction can create `REQ-SVA-###` requirements and map them to contract properties with `spec_sva_id` and the same role. The skill can also infer/generate SVA from features/requirements; imported spec SVA complements them and must not be silently weakened. Only a human-approved `formal/spec/spec_sva_waivers.json` may excuse an imported item.
 13. **Multi-clock/reset domains.** Contracts may declare `design.clocks/resets` and per-property `clock/reset/domain`. Renderers and harnesses bind each property to its declared domain.
-14. **Waveform evidence per SVA.** For each property, the flow always emits **both a VCD and a snapshot SVG** in `formal/reports/waveforms/` (`PRP-XXX.vcd` + `PRP-XXX.svg`). Real counterexample/witness traces are copied when available; otherwise a synthetic sanity VCD is generated and clearly labeled, so human first-check always has waveform+snapshot.
+14. **Waveform evidence per SVA.** For each property, the flow emits VCD + GTKW + signals evidence in `formal/reports/waveforms/` (`PRP-XXX.vcd`, `PRP-XXX.gtkw`, `PRP-XXX.signals.json`). Real counterexample/witness traces are used when available; otherwise a clearly labeled synthetic sanity VCD is generated for debug convenience.
 
 ## Input trust boundary
 
@@ -70,7 +70,8 @@ You do not need to name scripts, stages or report files in the request.
 
 * Python 3.9+ (standard library only).
 * One backend on `PATH`:
-  * **SymbiYosys** (`sby`) — the default, recommended for new projects;
+  * **Q3AFORMAL** (`q3aformal-sourcecheck`) — the default;
+  * **SymbiYosys** (`sby`) — alternative, good for SBY flows;
   * **Yosys** (`yosys`) — dependency-free fallback, fully supported;
   * a **commercial tool** (for example VC Formal) configured in
     `formal/tools.json` as a generic command backend.
@@ -84,8 +85,8 @@ available, and the recorded pipeline state.
 Required:
 
 ```
-spec/spec.md          # or any path passed with --spec
-RTL sources           # filelist.f, a directory of .sv files, or explicit sources
+Hardware Description Specification   # file or directory; formats may vary
+RTL sources                         # filelist.f, a directory of .sv files, or explicit sources
 ```
 
 Optional, when the project comes from Q3TUI:
@@ -105,7 +106,7 @@ python3 scripts/fv.py init \
   --rtl /path/to/rtl/
 ```
 
-`--spec` accepts the `spec.md` file or the directory that contains it.
+`--spec` accepts a specification file or a directory containing the Hardware Description Specification.
 
 ## Quick start
 
@@ -149,7 +150,7 @@ usage or setup error.
 ## Pipeline
 
 ```
-rules (generated/checked) ──> spec.md ──> requirements.md ──> requirements.json
+rules (generated/checked) ──> HDS/spec ──> requirements.md ──> requirements.json
                                               (LLM)          │  + questions.{json,md}
                                                              v
                        input_bundle.json ──> formal_contract.json (LLM)
@@ -188,7 +189,7 @@ its inputs changed since it ran.
 
 ```
 project/
-  spec/spec.md                      input (evidence source)
+  <hds>/...                         input Hardware Description Specification (evidence source)
   schemas/structured_spec.json      optional input (Q3TUI)
   schemas/final_config.json         optional input (Q3TUI)
   src/rtl/filelist.f                input RTL
@@ -220,7 +221,7 @@ project/
       sva_review.json / .md         SVA/constraint review
       regression.json / .md         regression comparison
       regression-junit.xml
-      waveforms/                    per-SVA VCD + SVG snapshot evidence (always both)
+      waveforms/                    per-SVA VCD + GTKW + signals evidence
       logs/                         raw backend logs
     regression/baseline.json        committed baseline
     results/formal_results.json     last full results
@@ -244,7 +245,7 @@ Do not edit `formal/rules/*`, `formal/src/generated`, `formal/build`,
   "spec": {
     "structured": "schemas/structured_spec.json",
     "config": "schemas/final_config.json",
-    "markdown": "spec/spec.md"
+    "markdown": "<path-to-hardware-description-spec>"
   },
   "rtl": {"filelist": "src/rtl/filelist.f"},
   "clock": {"signal": "i_clk", "edge": "posedge"},
@@ -269,21 +270,31 @@ Do not edit `formal/rules/*`, `formal/src/generated`, `formal/build`,
 
 ## Tools and backends
 
-`formal/tools.json` is created with SymbiYosys as the default:
+`formal/tools.json` is created with Q3AFORMAL as the default:
 
 ```json
 {
   "schema_version": "1.0",
-  "default": "symbiyosys",
+  "default": "q3aformal",
   "backends": {
+    "q3aformal": {
+      "kind": "q3aformal",
+      "description": "Q3AFORMAL manifest-driven formal verification (default)",
+      "executable": "q3aformal-sourcecheck",
+      "engine": "pdr",
+      "profile": "Q3A-P0-R0.9.1",
+      "timeout_s": 300
+    },
     "symbiyosys": {
       "kind": "symbiyosys",
+      "description": "SymbiYosys (sby) with the smtbmc engine",
       "executable": "sby",
       "engine": "smtbmc",
       "timeout_s": 300
     },
     "yosys": {
       "kind": "yosys",
+      "description": "Direct Yosys SAT, shipped as the dependency-free fallback",
       "executable": "yosys",
       "timeout_s": 300
     },
@@ -310,6 +321,11 @@ Do not edit `formal/rules/*`, `formal/src/generated`, `formal/build`,
 Selection order: `--backend` CLI override, then `design.json
 formal.backend`, then the tools `default`.
 
+Q3AFORMAL runs from a generated `.q3a` manifest and uses the generated SVA
+checker as a property source. Profile compatibility matters: baseline
+`Q3A-P0-R0.9.1` is two-valued/single-clock and rejects async-reset event lists
+and some SVA forms; use an appropriate Q3AFORMAL development profile when needed.
+
 The commercial backend is intentionally generic. You provide the command, a
 script template, a result regular expression and a status map. A log without a
 recognised result line is `ERROR`, never a pass. Before trusting it, verify the
@@ -318,8 +334,8 @@ the project's validation notes.
 
 ```bash
 python3 scripts/fv.py tools --design ... --list
-python3 scripts/fv.py tools --design ... --backend vc_formal
-python3 scripts/fv.py run  --design ... --backend yosys   # one-off override
+python3 scripts/fv.py tools --design ... --backend q3aformal
+python3 scripts/fv.py run  --design ... --backend symbiyosys   # one-off override
 ```
 
 ## Requirement extraction
@@ -423,7 +439,7 @@ or `info`. `depth` overrides the global bound. `disable_reset` defaults to
 ### Portable expression subset
 
 ```
-signals     top-level ports (whole signal, one index, or a 1-D part-select)
+signals     observable design signals: top-level ports and, when needed, internal state (whole signal, one index, or a 1-D part-select)
 constants   4'd15, 8'hFF, '0, '1, parameters resolved at render time
 operators   ! ~ & | ^ && || == != === !== < <= > >= << >> + - * / % ?:
 functions   prev(x) rose(x) fell(x) stable(x) onehot(x) onehot0(x)
@@ -607,7 +623,8 @@ that case.
 
 | Symptom | Check |
 |---|---|
-| `sby` missing | Install OSS CAD Suite, or select `yosys` in `tools.json` / `--backend yosys`. |
+| `q3aformal-sourcecheck` missing | Install/build Q3AFORMAL and put `q3aformal-sourcecheck` on PATH, or select `symbiyosys`/`yosys` in `tools.json` / `--backend ...`. |
+| `sby` missing | Install OSS CAD Suite, or select `q3aformal`/`yosys` in `tools.json` / `--backend ...`. |
 | Extraction error | `Requirement`, `Feature`, `Source`, `Evidence`, `Clarity` fields; evidence must be verbatim. |
 | Blocking question | Answer in `formal/spec/answers.json` or set `Blocking: no` with a reason. |
 | `REQ_UNCLEAR_FORMALIZED` | The requirement cannot be formalized until its clarity is `clear`. |
@@ -627,9 +644,9 @@ that case.
   `not_formalizable` with a reason.
 * Multi-clock/reset domains are supported via `design.clocks/resets` and per-property `clock/reset/domain`. Each property is bound to one declared domain; cross-domain/CDC metastability, synchronizer MTBF, and analog timing are out of scope unless modeled explicitly.
 * Top-level parameters must be integers.
-* Yosys and SymbiYosys are live-qualified by the portable/live test suite in environments where they are installed; VC Formal/commercial backends are adapter/conformance-tested only until run on a licensed environment with pass/fail/timeout/vacuity qualification. See `docs/validation.md`.
+* Q3AFORMAL is supported as a backend integration (manifest generation + JSON status mapping); live qualification depends on the installed Q3AFORMAL build/profile. Yosys and SymbiYosys are live-qualified by the portable/live test suite in environments where they are installed; VC Formal/commercial backends are adapter/conformance-tested only until run on a licensed environment with pass/fail/timeout/vacuity qualification. See `docs/validation.md`.
 * Bounded proofs (`BMC_PASS`) are not proofs; only `PROVEN` is a proof, and only for the configuration in `scope.configuration`. Cover no-witness is `NOT_REACHED_WITHIN_BOUND` unless a backend explicitly proves unreachability.
-* Waveform evidence always includes both `PRP-XXX.vcd` and `PRP-XXX.svg`. Real backend traces are used when found; otherwise a clearly labeled synthetic sanity VCD is generated.
+* Waveform evidence includes `PRP-XXX.vcd`, `PRP-XXX.gtkw`, and `PRP-XXX.signals.json`. Real backend traces are used when found; otherwise a clearly labeled synthetic sanity VCD is generated.
 
 See `docs/q3tui-integration.md` for the Q3TUI flow, `docs/reports.md` for report
 schemas and `docs/validation.md` for the validation record.

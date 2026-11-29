@@ -381,6 +381,10 @@ def _limitations(harness: dict[str, Any], backend: str) -> list[str]:
         first = ("SymbiYosys/smtbmc BMC is bounded; a passing BMC is not a proof.",
                  "SymbiYosys `prove` uses k-induction; properties that are not "
                  "inductive remain unproven even when the BMC base case passes.")
+    elif backend == "q3aformal":
+        first = ("Q3AFORMAL results depend on the selected engine/profile; BOUNDED_PASS/BMC_PASS is not a proof.",
+                 "Q3AFORMAL PDR/induction proofs are unbounded only when the tool reports PROVEN with checked evidence under the recorded assumptions/profile.",
+                 "Q3AFORMAL profile compatibility matters (e.g. async reset/disable iff may require development profiles); unsupported constructs are reported as setup/unsupported errors.")
     else:
         first = (f"Results come from the configured backend {backend!r}; its result "
                  "classification is only as reliable as `result_pattern` in formal/tools.json.",
@@ -652,7 +656,7 @@ def _markdown(results: dict[str, Any]) -> str:
         bmc = _phase_display(p, "bmc")
         ind = _phase_display(p, "induction")
         title = _md_escape(p.get("title") or "")
-        wav = p.get("waveform_vcd") or p.get("waveform_svg") or ""
+        wav = p.get("waveform_vcd") or p.get("waveform_gtkw") or ""
         wav_cell = f"`{_md_escape(wav)}`" if wav else ""
         if p.get("evidence_class") == "illustrative":
             wav_cell = (wav_cell + " *(illustrative)*").strip()
@@ -680,7 +684,7 @@ def _markdown(results: dict[str, Any]) -> str:
             lines.append(f"- **Triage:** {triage(p)}")
             if p.get("error"):
                 lines.append(f"- **Error:** {_md_escape(p['error'])}")
-            for k, label in (("trace_vcd","Trace VCD"), ("waveform_vcd","Waveform VCD"), ("waveform_gtkw","GTKWave save"), ("waveform_svg","Waveform SVG")):
+            for k, label in (("trace_vcd","Trace VCD"), ("waveform_vcd","Waveform VCD"), ("waveform_gtkw","GTKWave save"), ("waveform_signals_json","Signals JSON")):
                 if p.get(k):
                     lines.append(f"- **{label}:** `{p[k]}`")
             if p.get("trace_kind"):
@@ -1189,10 +1193,10 @@ def _merge_waveform_artifacts(manifest: dict[str, Any], results: dict[str, Any],
         a = by_id.get(str(p.get("id")))
         if not a:
             continue
-        for k in ("vcd", "svg", "gtkw", "signals_json", "vcd_kind", "trace_kind", "evidence_class", "signals_of_interest", "counterexample_summary"):
+        for k in ("vcd", "gtkw", "signals_json", "vcd_kind", "trace_kind", "evidence_class", "signals_of_interest", "counterexample_summary"):
             if a.get(k):
                 target = k
-                if k in ("vcd", "svg", "gtkw"):
+                if k in ("vcd", "gtkw"):
                     target = "waveform_" + k
                 p[target] = a[k]
         if a.get("vcd_source"):

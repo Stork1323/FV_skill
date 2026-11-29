@@ -111,10 +111,11 @@ class ExpressionTests(unittest.TestCase):
                 validate_expr(expr, _interface(), v, "test")
                 self.assertFalse(v.ok)
 
-    def test_unknown_signal_and_nested_history_are_rejected(self) -> None:
+    def test_unknown_signal_warns_and_nested_history_is_rejected(self) -> None:
         v = Validation()
         validate_expr("internal_state == 1", _interface(), v, "test")
-        self.assertFalse(v.ok)
+        self.assertTrue(v.ok, [str(e) for e in v.errors])
+        self.assertTrue(any(w.code == "EXPR_INTERNAL_SIGNAL" for w in v.warnings), [str(w) for w in v.warnings])
         v = Validation()
         validate_expr("prev(rose(q))", _interface(), v, "test")
         self.assertFalse(v.ok)
@@ -365,11 +366,12 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(v.ok)
         self.assertTrue(any(e.code.startswith("EVIDENCE") for e in v.errors), [str(e) for e in v.errors])
 
-    def test_unknown_signal_is_rejected(self) -> None:
+    def test_internal_signal_is_allowed_with_warning(self) -> None:
         contract = json.loads(json.dumps(self.contract))
         contract["properties"][1]["expr"] = "not_a_port == 0"
         v = self._validate(contract)
-        self.assertFalse(v.ok)
+        self.assertTrue(v.ok, [str(e) for e in v.errors])
+        self.assertTrue(any(w.code == "EXPR_INTERNAL_SIGNAL" for w in v.warnings), [str(w) for w in v.warnings])
 
     def test_partial_formalization_needs_a_limitation(self) -> None:
         contract = json.loads(json.dumps(self.contract))
@@ -684,7 +686,7 @@ class MultiClockContractTests(unittest.TestCase):
 
 
 class WaveformEvidenceTests(unittest.TestCase):
-    def test_waveforms_always_generate_vcd_and_svg(self) -> None:
+    def test_waveforms_always_generate_vcd_and_gtkw(self) -> None:
         from fv_waveform import generate_for_results
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -716,7 +718,7 @@ class WaveformEvidenceTests(unittest.TestCase):
             self.assertEqual(out["generated"], 2)
             for pid in ("PRP-001", "COV-001"):
                 self.assertTrue((root / "formal" / "reports" / "waveforms" / f"{pid}.vcd").is_file())
-                self.assertTrue((root / "formal" / "reports" / "waveforms" / f"{pid}.svg").is_file())
+                self.assertFalse((root / "formal" / "reports" / "waveforms" / f"{pid}.svg").exists())
                 self.assertTrue((root / "formal" / "reports" / "waveforms" / f"{pid}.gtkw").is_file())
                 self.assertTrue((root / "formal" / "reports" / "waveforms" / f"{pid}.signals.json").is_file())
             kinds = {a["property"]: a["vcd_kind"] for a in out["artifacts"]}
@@ -967,7 +969,7 @@ class ContractClarityTests(unittest.TestCase):
 
 
 class ToolConfigTests(unittest.TestCase):
-    def test_default_backend_is_symbiyosys(self) -> None:
+    def test_default_backend_is_q3aformal(self) -> None:
         from fv_tools import backend_name, ensure_tools, load_tools
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -977,8 +979,8 @@ class ToolConfigTests(unittest.TestCase):
             path = ensure_tools(manifest)
             self.assertTrue(path.is_file())
             tools = load_tools(manifest, create=False)
-            self.assertEqual(tools["default"], "symbiyosys")
-            self.assertEqual(backend_name(manifest, tools), "symbiyosys")
+            self.assertEqual(tools["default"], "q3aformal")
+            self.assertEqual(backend_name(manifest, tools), "q3aformal")
             manifest["_formal"]["backend"] = "yosys"
             self.assertEqual(backend_name(manifest, tools), "yosys")
             self.assertEqual(backend_name(manifest, tools, "vc_formal"), "vc_formal")
@@ -1310,7 +1312,7 @@ class SpecOnlyWorkflowTests(unittest.TestCase):
             self.assertFalse((formal / "schemas" / "input_bundle.json").is_file())
             self.assertIn("prepare skipped", out)
             tools = json.loads((formal / "tools.json").read_text())
-            self.assertEqual(tools["default"], "symbiyosys")
+            self.assertEqual(tools["default"], "q3aformal")
             self.assertTrue((formal / "rules" / "manifest.json").is_file())
             metadata = json.loads((formal / "spec" / "requirements.json").read_text())
             self.assertEqual(metadata["stats"]["requirements"], 0)

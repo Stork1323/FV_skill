@@ -151,7 +151,7 @@ class LiveDualClockQualification(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             for pid in by:
                 self.assertTrue((proj / "formal" / "reports" / "waveforms" / f"{pid}.vcd").is_file(), pid)
-                self.assertTrue((proj / "formal" / "reports" / "waveforms" / f"{pid}.svg").is_file(), pid)
+                self.assertTrue((proj / "formal" / "reports" / "waveforms" / f"{pid}.gtkw").is_file(), pid)
 
     @unittest.skipUnless(_has("sby"), "sby required")
     def test_sby_multiclock_domains(self):

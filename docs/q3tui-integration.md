@@ -258,7 +258,7 @@ validator checks:
 * every requirement appears exactly once with a disposition;
 * non-clear requirements are not `formalized` (`REQ_UNCLEAR_FORMALIZED`);
 * every disposition and property quotes evidence found in the spec;
-* only top-level ports, resolved integer parameters and the portable functions
+* observable design signals (top-level ports and, when needed, internal state), resolved integer parameters and the portable functions
   are used;
 * partial formalization carries a `limitations` sentence;
 * `scope.configuration` matches the elaborated parameters.

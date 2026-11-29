@@ -413,6 +413,12 @@ def validate_expr(expr: str, interface: dict[str, Any], result: Validation,
     _balance(expr, result, where)
     ports = {p["name"]: p for p in interface.get("ports") or []}
     params = set((interface.get("parameters") or {})) | set((interface.get("localparams") or {}))
+    sva_keywords = {
+        "always", "property", "assert", "assume", "cover", "sequence", "endmodule", "module",
+        "initial", "final", "iff", "throughout", "within", "intersect", "first_match",
+        "disable", "posedge", "negedge", "wait", "generate", "endgenerate", "logic", "wire",
+        "reg", "input", "output", "assign",
+    }
     for kind, val in tokenize(expr):
         if kind == "other":
             result.error("EXPR_TOKEN", where,
@@ -429,9 +435,14 @@ def validate_expr(expr: str, interface: dict[str, Any], result: Validation,
                 continue
             if val in ports or val in params:
                 continue
-            result.error("EXPR_SIGNAL", where,
-                         f"unknown signal/parameter {val!r}; only top-level ports and resolved "
-                         "parameters are in scope")
+            if val.lower() in sva_keywords:
+                result.error("EXPR_SVA_KEYWORD", where,
+                             f"SVA/HDL keyword {val!r} is not allowed in contract expressions; "
+                             "use the portable expression subset and property kind/role fields")
+                continue
+            result.warn("EXPR_INTERNAL_SIGNAL", where,
+                         f"{val!r} is not a top-level port/parameter; treating as internal design state. "
+                         "Ensure it is observable/formalizable in the selected formal flow.")
     calls = find_calls(expr)
     for name, arg, _s, _e in calls:
         if name not in FUNCS:
@@ -1394,10 +1405,98 @@ def load_contract(manifest: dict[str, Any], contract_path: Path | None = None) -
     return contract, bundle, interface
 
 
+def render_contract_markdown(contract: dict[str, Any], bundle: dict[str, Any] | None = None,
+                             validation: Validation | None = None) -> str:
+    design = contract.get("design") or {}
+    reqs = contract.get("requirements") or []
+    props = contract.get("properties") or []
+    by_req: dict[str, list[dict[str, Any]]] = {}
+    for p in props:
+        by_req.setdefault(str(p.get("req") or ""), []).append(p)
+    lines: list[str] = []
+    lines.append(f"# Formal Contract Review: {design.get('top','(unknown)')}")
+    lines.append("")
+    lines.append("Human-readable review artifact. The source of truth is `formal/schemas/formal_contract.json`.")
+    lines.append("Generated SVA checker source (`formal/src/generated/...`) is optional for review; focus on requirements, properties, assumptions, and evidence.")
+    lines.append("")
+    lines.append("## Design")
+    lines.append("")
+    lines.append(f"- Top: `{design.get('top','')}`")
+    clock = design.get("clock") or {}
+    reset = design.get("reset") or {}
+    if clock:
+        lines.append(f"- Clock: `{clock.get('signal','')}` ({clock.get('edge','')})")
+    if reset:
+        lines.append(f"- Reset: `{reset.get('signal','')}` ({reset.get('active','')}-active, {reset.get('kind','')})")
+    if validation is not None:
+        lines.append(f"- Validation: {'OK' if validation.ok else 'FAILED'} ({len(validation.errors)} errors, {len(validation.warnings)} warnings)")
+    lines.append("")
+    lines.append("## Requirements")
+    lines.append("")
+    for r in reqs:
+        rid = str(r.get("id",""))
+        disp = str(r.get("disposition",""))
+        lines.append(f"### {rid} [{disp}]")
+        text = ""
+        if bundle:
+            for br in (bundle.get("requirements") or []):
+                if str(br.get("id")) == rid:
+                    text = str(br.get("text") or "")
+                    break
+        if text:
+            lines.append(f"- Requirement: {text}")
+        lines.append(f"- Owner: `{r.get('owner','')}`")
+        reason = str(r.get("reason") or "").strip()
+        if reason:
+            lines.append(f"- Reason: {reason}")
+        lim = str(r.get("limitations") or "").strip()
+        if lim:
+            lines.append(f"- Limitations: {lim}")
+        rprops = by_req.get(rid, [])
+        if rprops:
+            lines.append("- Properties:")
+            for p in rprops:
+                pid = p.get("id","")
+                role = p.get("role","")
+                kind = p.get("kind","")
+                expr = p.get("expr") or p.get("trigger") or p.get("signal") or ""
+                lines.append(f"  - `{pid}` ({role}, {kind}): `{expr}`")
+                if p.get("intent"):
+                    lines.append(f"    - intent: {p.get('intent')}")
+        else:
+            lines.append("- Properties: (none)")
+        ev = r.get("evidence") or {}
+        if ev.get("quote"):
+            lines.append(f"- Evidence: {ev.get('section','')} — \"{ev.get('quote')}\"")
+        lines.append("")
+    if validation and (validation.errors or validation.warnings):
+        lines.append("## Validation issues")
+        lines.append("")
+        for e in validation.errors:
+            lines.append(f"- ERROR {e}")
+        for w in validation.warnings:
+            lines.append(f"- WARN {w}")
+        lines.append("")
+    return "\n".join(lines)
+
+
+def write_contract_markdown(manifest: dict[str, Any], contract: dict[str, Any],
+                            bundle: dict[str, Any] | None = None,
+                            validation: Validation | None = None) -> Path:
+    root = project_root(manifest)
+    out = root / "formal" / "reports" / "formal_contract.md"
+    write_text(out, render_contract_markdown(contract, bundle, validation))
+    return out
+
+
 def validate_design(manifest: dict[str, Any], contract_path: Path | None = None,
                     strict: bool = False) -> tuple[Validation, dict[str, Any], dict[str, Any], dict[str, Any]]:
     contract, bundle, interface = load_contract(manifest, contract_path)
     result = validate_contract(manifest, contract, bundle, interface, strict=strict)
+    try:
+        write_contract_markdown(manifest, contract, bundle, result)
+    except Exception:
+        pass
     return result, contract, bundle, interface
 
 

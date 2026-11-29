@@ -972,7 +972,7 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
             "parameters": interface.get("parameters") or {},
         },
         "formal": {
-            "backend": formal.get("backend") or "yosys",
+            "backend": formal.get("backend") or "q3aformal",
             "depth": default_depth,
             "timeout_s": int(formal.get("timeout_s") or 300),
             "jobs": int(formal.get("jobs") or 1),

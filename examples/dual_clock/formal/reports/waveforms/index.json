@@ -10,7 +10,6 @@
       "vcd_kind": "synthetic_no_trace",
       "note": "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes both VCD and snapshot.",
       "vcd": "formal/reports/waveforms/PRP-REQ-001-01.vcd",
-      "svg": "formal/reports/waveforms/PRP-REQ-001-01.svg",
       "evidence": "waveform+vcd"
     },
     {
@@ -21,7 +20,6 @@
       "vcd_kind": "synthetic_no_trace",
       "note": "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes both VCD and snapshot.",
       "vcd": "formal/reports/waveforms/PRP-REQ-002-01.vcd",
-      "svg": "formal/reports/waveforms/PRP-REQ-002-01.svg",
       "evidence": "waveform+vcd"
     },
     {
@@ -32,7 +30,6 @@
       "vcd_kind": "synthetic_no_trace",
       "note": "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes both VCD and snapshot.",
       "vcd": "formal/reports/waveforms/PRP-REQ-003-01.vcd",
-      "svg": "formal/reports/waveforms/PRP-REQ-003-01.svg",
       "evidence": "waveform+vcd"
     },
     {
@@ -43,7 +40,6 @@
       "vcd_kind": "synthetic_no_trace",
       "note": "No backend trace VCD found; generated synthetic sanity VCD so evidence always includes both VCD and snapshot.",
       "vcd": "formal/reports/waveforms/PRP-REQ-004-01.vcd",
-      "svg": "formal/reports/waveforms/PRP-REQ-004-01.svg",
       "evidence": "waveform+vcd"
     },
     {
@@ -54,7 +50,6 @@
       "vcd_source": "formal/build/sby/cov_req_005_01/bmc/engine_0/trace0.vcd",
       "vcd_kind": "trace",
       "vcd": "formal/reports/waveforms/COV-REQ-005-01.vcd",
-      "svg": "formal/reports/waveforms/COV-REQ-005-01.svg",
       "evidence": "waveform+vcd"
     }
   ]

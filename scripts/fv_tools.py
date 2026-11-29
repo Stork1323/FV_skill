@@ -2,8 +2,8 @@
 
 The skill does not hard-code a prover.  ``formal/tools.json`` names the default
 backend and holds one configuration object per backend.  The checked-in default
-is SymbiYosys; ``yosys`` remains available as a dependency-free fallback and a
-generic ``command`` backend connects commercial tools such as VC Formal.
+is Q3AFORMAL; SymbiYosys and Yosys remain available alternatives, and a generic
+``command`` backend connects commercial tools such as VC Formal.
 
 Configuration is data, not code.  A commercial backend is described by the
 command to run, the files it consumes and regular expressions that classify its
@@ -29,7 +29,7 @@ from fv_common import (
 )
 
 TOOLS_SCHEMA_VERSION = "1.0"
-DEFAULT_BACKEND = "symbiyosys"
+DEFAULT_BACKEND = "q3aformal"
 
 # The command backend is intentionally generic.  The VC Formal entry is a
 # template: fill `command` with the site's invocation and `result_pattern` with
@@ -38,6 +38,14 @@ DEFAULT_TOOLS: dict[str, Any] = {
     "schema_version": TOOLS_SCHEMA_VERSION,
     "default": DEFAULT_BACKEND,
     "backends": {
+        "q3aformal": {
+            "kind": "q3aformal",
+            "description": "Q3AFORMAL manifest-driven formal verification (default)",
+            "executable": "q3aformal-sourcecheck",
+            "engine": "pdr",
+            "profile": "Q3A-P0-R0.9.1",
+            "timeout_s": 300,
+        },
         "symbiyosys": {
             "kind": "symbiyosys",
             "description": "SymbiYosys (sby) with the smtbmc engine",
@@ -78,7 +86,7 @@ def tools_path(manifest: dict[str, Any]) -> Path:
 
 
 def ensure_tools(manifest: dict[str, Any], force: bool = False) -> Path:
-    """Create formal/tools.json with the SymbiYosys default if it is missing."""
+    """Create formal/tools.json with the Q3AFORMAL default if it is missing."""
     path = tools_path(manifest)
     if path.is_file() and not force:
         return path
@@ -107,13 +115,24 @@ def load_tools(manifest: dict[str, Any], create: bool = True) -> dict[str, Any]:
     backends = tools.get("backends")
     if not isinstance(backends, dict) or not backends:
         raise FvError(f"{path}: `backends` must be a non-empty object")
+    changed = False
+    if "q3aformal" not in backends:
+        backends["q3aformal"] = dict(DEFAULT_TOOLS["backends"]["q3aformal"])
+        changed = True
     if not tools.get("default"):
         tools["default"] = DEFAULT_BACKEND
+        changed = True
+    # Migrate old defaults to Q3AFORMAL; explicit non-default selections are kept.
+    if tools.get("default") in ("yosys", "symbiyosys"):
+        tools["default"] = DEFAULT_BACKEND
+        changed = True
     if tools["default"] not in backends:
         raise FvError(
             f"{path}: default backend {tools['default']!r} is not in `backends` "
             f"({', '.join(sorted(backends))})"
         )
+    if changed:
+        write_json(path, tools)
     return tools
 
 
@@ -147,7 +166,15 @@ def executable(cfg: dict[str, Any]) -> str | None:
     exe = cfg.get("executable")
     if not exe:
         return None
-    return shutil.which(str(exe))
+    found = shutil.which(str(exe))
+    if found:
+        return found
+    if cfg.get("kind") == "q3aformal":
+        for alt in ("q3aformal-sourcecheck", "q3aformal"):
+            found = shutil.which(alt)
+            if found:
+                return found
+    return None
 
 
 def available(cfg: dict[str, Any]) -> bool:
@@ -207,9 +234,12 @@ def ensure_runnable(manifest: dict[str, Any], tools: dict[str, Any],
         )
     if not available(cfg):
         hint = ""
-        if kind == "symbiyosys":
+        if kind == "q3aformal":
+            hint = (" Install/build Q3AFORMAL and ensure q3aformal-sourcecheck is on PATH, "
+                    "or select 'symbiyosys'/'yosys' backend in formal/tools.json.")
+        elif kind == "symbiyosys":
             hint = (" Install OSS CAD Suite (which provides sby) or select the "
-                    "'yosys' backend in formal/tools.json.")
+                    "'yosys'/'q3aformal' backend in formal/tools.json.")
         elif kind == "command":
             hint = " Fill the backend's `command` template in formal/tools.json."
         raise FvError(
@@ -227,7 +257,7 @@ def validate_tools(tools: dict[str, Any], path: Path) -> list[str]:
             errors.append(f"{path}: backend {name!r} must be an object")
             continue
         kind = cfg.get("kind")
-        if kind not in ("yosys", "symbiyosys", "command"):
+        if kind not in ("yosys", "symbiyosys", "q3aformal", "command"):
             errors.append(f"{path}: backend {name!r} has unknown kind {kind!r}")
         if kind == "command":
             cmd = cfg.get("command")

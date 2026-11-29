@@ -6,6 +6,7 @@ from typing import Any
 
 from fv_common import FvError
 import fv_command
+import fv_q3aformal
 import fv_sby
 import fv_yosys
 
@@ -18,6 +19,8 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
         return fv_yosys.run_property(harness, prop, depth, timeout_s, induction, quiet=quiet)
     if kind == "symbiyosys":
         return fv_sby.run_property(harness, prop, cfg, depth, timeout_s, induction, quiet=quiet)
+    if kind == "q3aformal":
+        return fv_q3aformal.run_property(harness, prop, cfg, depth, timeout_s, induction, quiet=quiet)
     if kind == "command":
         return fv_command.run_property(harness, prop, cfg, depth, timeout_s, induction, quiet=quiet)
     raise FvError(f"unsupported backend kind {kind!r}")

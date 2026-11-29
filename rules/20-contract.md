@@ -12,9 +12,9 @@
 4. A non-clear requirement cannot be `formalized`; resolve its question, or
    use `partially_formalized`, `assumption`, `not_formalizable` or
    `out_of_scope` with a reason and an explicit limitation.
-5. Every property cites one requirement, quotes evidence, and uses only
-   top-level ports, resolved integer parameters and the functions
-   `prev`, `rose`, `fell`, `stable`, `onehot`, `onehot0`.
+5. Every property cites one requirement, quotes evidence, and uses observable design signals
+   (top-level ports and/or internal design state such as CSR/counter/FIFO/FSM when needed),
+   resolved integer parameters, and the functions `prev`, `rose`, `fell`, `stable`, `onehot`, `onehot0`.
 6. Property kinds: `always`, `next`, `response`, `stability`, `reset_value`,
    `cover`. Roles: `assert`, `assume`, `cover`.
 7. `response` needs integer `min_delay` and `max_delay` with
