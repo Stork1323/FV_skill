@@ -394,6 +394,7 @@ def _limitations(harness: dict[str, Any], backend: str) -> list[str]:
         "Cover properties report reachability within the BMC depth, not exhaustive reachability.",
         "The generated standard SVA file is not executed by this run; it is provided for commercial tools.",
         "Assumptions are environment rules. A VACUOUS assumption means its active condition was not reached.",
+        "Multi-clock properties are checked per declared clock domain; this flow does not claim CDC/RDC closure.",
     ]
 
 
@@ -484,15 +485,26 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
     if unmapped > 0:
         warnings.append(f"completeness ledger has {unmapped} unmapped normative statement(s)")
 
-    # Strict signoff: mandatory unresolved obligations must block unless excepted.
+    # Signoff: execution/bounded checks can pass without full proof closure.
+    signoff_ready = not blocking
     strict_blocking = list(blocking)
+    proof_complete = all(r.get("status") == "PROVEN" for r in reqs
+                         if r.get("disposition") == "formalized")
+    if not proof_complete:
+        unproven = [str(r.get("id")) for r in reqs
+                    if r.get("disposition") == "formalized" and r.get("status") != "PROVEN"]
+        unproven = [rid for rid in unproven if rid not in excepted and f"req:{rid}" not in excepted]
+        if unproven:
+            strict_blocking.append(
+                "formal closure incomplete; formalized requirements not fully proven: "
+                + ", ".join(sorted(unproven)))
     strict_ready = not strict_blocking
 
     return {
         "schema_version": "1.1",
         "execution_complete": all(p.get("status") not in ("ERROR", "TIMEOUT") for p in props),
-        "proof_complete": all(r.get("status") == "PROVEN" for r in reqs
-                              if r.get("disposition") == "formalized"),
+        "proof_complete": proof_complete,
+        "formal_closure_ready": strict_ready,
         "reachability_checked": not any(p.get("role") == "cover"
                                         and p.get("status") in ("UNREACHABLE", "NOT_REACHED_WITHIN_BOUND", "PROVEN_UNREACHABLE")
                                         and p.get("severity") == "error"
@@ -502,7 +514,7 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
         "regression_clean": regression.get("overall") in (None, "", "PASS"),
         "no_requirement_gaps": not unresolved_reqs,
         "strict_signoff_ready": strict_ready,
-        "signoff_ready": strict_ready,
+        "signoff_ready": signoff_ready,
         "blocking_reasons": strict_blocking,
         "warnings": warnings,
         "exceptions_applied": sorted(excepted),
@@ -574,8 +586,11 @@ def _markdown(results: dict[str, Any]) -> str:
     lines.append("- Treat `FAIL` as a counterexample-backed mismatch: inspect trace, requirement evidence, and RTL behavior.")
     lines.append("- Treat `BMC_PASS` as bounded only; do not claim unbounded proof.")
     lines.append("- Treat `UNREACHABLE`/`NOT_REACHED_WITHIN_BOUND` as missing reachability evidence; check assumptions, reset, and stimulus.")
+    lines.append("- Treat `COVERED` as bounded reachability evidence only; it is not exhaustive reachability or functional proof.")
     lines.append("")
     lines.append("## Signoff readiness")
+    lines.append("")
+    lines.append("- `signoff_ready` means execution/bounded verification gates passed. `strict_signoff_ready`/`formal_closure_ready` require full proof closure for formalized requirements or explicit approved exceptions.")
     lines.append("")
     for k, v in signoff.items():
         if k in ("blocking_reasons", "warnings", "exceptions_applied"):
@@ -639,6 +654,8 @@ def _markdown(results: dict[str, Any]) -> str:
         title = _md_escape(p.get("title") or "")
         wav = p.get("waveform_vcd") or p.get("waveform_svg") or ""
         wav_cell = f"`{_md_escape(wav)}`" if wav else ""
+        if p.get("evidence_class") == "illustrative":
+            wav_cell = (wav_cell + " *(illustrative)*").strip()
         lines.append(f"| `{p['id']}` | `{p.get('req')}` | {title} | {p.get('kind')} | {p.get('role')} | "
                      f"{p.get('depth')} | {bmc} | {ind} | **{p.get('status')}** | {wav_cell} |")
     lines.append("")
@@ -666,6 +683,12 @@ def _markdown(results: dict[str, Any]) -> str:
             for k, label in (("trace_vcd","Trace VCD"), ("waveform_vcd","Waveform VCD"), ("waveform_gtkw","GTKWave save"), ("waveform_svg","Waveform SVG")):
                 if p.get(k):
                     lines.append(f"- **{label}:** `{p[k]}`")
+            if p.get("trace_kind"):
+                lines.append(f"- **Trace kind:** `{p['trace_kind']}` ({p.get('evidence_class','')})")
+            if p.get("evidence_class") == "illustrative":
+                lines.append("- **Evidence note:** waveform is illustrative/debug only; no real backend trace was available.")
+            if not p.get("trace_vcd") and p.get("status") in ("FAIL", "COVERED", "ASSUMED", "VACUOUS"):
+                lines.append("- **Trace evidence:** `NO_TRACE_AVAILABLE`")
             if p.get("signals_of_interest"):
                 sigs = ", ".join(f"`{s}`" for s in p.get("signals_of_interest")[:20])
                 lines.append(f"- **Signals of interest:** {sigs}")
@@ -805,6 +828,8 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         load_contract(manifest, contract_path)
     harness = (ensure_harness(manifest, contract_path, depth, quiet) if render_if_stale
                else load_harness(manifest))
+    from fv_pipeline import check_sva_approval
+    check_sva_approval(manifest)
     contract, bundle = _load_contract_bundle(manifest, contract_path, harness)
     root = project_root(manifest)
     props = list(harness.get("properties") or [])
@@ -1126,6 +1151,8 @@ def check_results_binding(results: dict[str, Any], manifest: dict[str, Any] | No
                     errors.append("results do not match rendered harness contract; rerender/rerun")
             except Exception:
                 pass
+    top_contract = (results.get("contract") or {}).get("sha256")
+    top_bundle = ((results.get("provenance") or {}).get("input_hashes") or {}).get("bundle_sha256")
     seen: set[str] = set()
     for i, p in enumerate(results.get("properties") or []):
         if not isinstance(p, dict):
@@ -1141,8 +1168,18 @@ def check_results_binding(results: dict[str, Any], manifest: dict[str, Any] | No
             errors.append(f"property {pid or i} missing status")
         if not p.get("config"):
             errors.append(f"property {pid or i} missing config binding")
-        if not p.get("artifact_hashes"):
+        ah = p.get("artifact_hashes")
+        if not ah:
             errors.append(f"property {pid or i} missing artifact_hashes")
+        elif isinstance(ah, dict):
+            if top_contract and ah.get("contract_sha256") and ah.get("contract_sha256") != top_contract:
+                errors.append(f"property {pid} contract hash does not match results contract")
+            if top_bundle and ah.get("bundle_sha256") and ah.get("bundle_sha256") != top_bundle:
+                errors.append(f"property {pid} bundle hash does not match results provenance")
+        if not p.get("run_id"):
+            errors.append(f"property {pid or i} missing run_id")
+        elif results.get("run_id") and p.get("run_id") != results.get("run_id"):
+            errors.append(f"property {pid} run_id does not match results run_id")
     return errors
 
 
@@ -1152,7 +1189,7 @@ def _merge_waveform_artifacts(manifest: dict[str, Any], results: dict[str, Any],
         a = by_id.get(str(p.get("id")))
         if not a:
             continue
-        for k in ("vcd", "svg", "gtkw", "signals_json", "vcd_kind", "signals_of_interest", "counterexample_summary"):
+        for k in ("vcd", "svg", "gtkw", "signals_json", "vcd_kind", "trace_kind", "evidence_class", "signals_of_interest", "counterexample_summary"):
             if a.get(k):
                 target = k
                 if k in ("vcd", "svg", "gtkw"):

@@ -19,10 +19,14 @@
 6. The contract is validated before rendering. Rendering before validation is
    not a supported workflow. The bundle is rebuilt from the current extraction
    and RTL before validation.
-7. A failing run never updates the regression baseline without `--force`, and
+7. **Compulsory human gate before run/signoff:** generated SVA/properties must be
+   human-reviewed. Review `formal/reports/sva_catalog.md` (results not required)
+   and/or generated SVA files, then record acceptance with
+   `fv.py approve-sva --design ... --reviewer ...`. Stale approvals are rejected.
+8. A failing run never updates the regression baseline without `--force`, and
    a review with errors never updates it unless `--allow-review-errors` is an
    explicit, documented exception.
-8. Do not edit files under `formal/build`, `formal/src/generated`,
+9. Do not edit files under `formal/build`, `formal/src/generated`,
    `formal/results` or `formal/reports`; they are regenerated.
-9. Do not edit `formal/rules/*`; the files are generated from the skill and
-   their hashes are recorded in every bundle and result.
+10. Do not edit `formal/rules/*`; the files are generated from the skill and
+    their hashes are recorded in every bundle and result.

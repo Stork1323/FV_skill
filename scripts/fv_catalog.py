@@ -168,6 +168,8 @@ def render_markdown(catalog: dict[str, Any]) -> str:
                 links.append(f"{label}: `{p[k]}`")
         if links:
             lines.append(f"- **Artifacts:** {' | '.join(links)}")
+        if p.get("evidence_class") == "illustrative" or p.get("trace_kind") == "synthetic":
+            lines.append("- **Trace evidence:** illustrative/synthetic only (NO_TRACE_AVAILABLE)")
         if p.get("notes"):
             lines.append(f"- **Notes:** {p.get('notes')}")
         lines.append("")

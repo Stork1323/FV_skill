@@ -362,7 +362,9 @@ def _sva_history_guard(prop: dict[str, Any], design: dict[str, Any]) -> str:
         return ""
     parts = ["$past(1'b1)"]
     if _disable_default(prop):
-        parts.append(f"$past(!({_reset_active_expr(design, prop)}))")
+        signal, active, _ = _design_reset(design, prop)
+        reset_inactive = signal if active == "low" else f"!{signal}"
+        parts.append(f"$past({reset_inactive})")
     return " && ".join(parts)
 
 
@@ -673,70 +675,48 @@ def _wrapper(prop: dict[str, Any], design: dict[str, Any], interface: dict[str, 
     return "\n".join(lines)
 
 
-def _sva_property(prop: dict[str, Any], design: dict[str, Any]) -> str:
+def _sva_body(prop: dict[str, Any], design: dict[str, Any]) -> list[str]:
     kind = str(prop["kind"])
     params = design.get("parameters") or {}
-    when = str(prop.get("when") or "").strip()
-    reset = _reset_active_expr(design, prop)
-    disable = _disable_default(prop)
-    hist_guard = _sva_history_guard(prop, design)
 
-    def antecedent(expr: str) -> str:
-        if hist_guard:
-            return f"({hist_guard}) && ({expr})"
-        return f"({expr})"
+    def _expr(field: str) -> str:
+        return map_expr(str(prop[field]).strip(), {}, "sva", params)
 
-    if kind == "cover":
-        body = map_expr(str(prop["expr"]), {}, "sva", params)
-        if when:
-            body = f"({map_expr(when, {}, 'sva', params)}) && ({body})"
-        body = antecedent(body)
-        if disable:
-            return f"cover property (@({_design_clock(design, prop)[1]} {_design_clock(design, prop)[0]}) disable iff ({reset}) ({body}));"
-        return f"cover property (@({_design_clock(design, prop)[1]} {_design_clock(design, prop)[0]}) ({body}));"
-
+    guards: list[str] = []
+    history = _sva_history_guard(prop, design)
+    if history:
+        guards.append(history)
     if kind == "reset_value":
-        body = map_expr(str(prop["expr"]), {}, "sva", params)
-        if when:
-            guard = f"({reset}) && ({map_expr(when, {}, 'sva', params)})"
-        else:
-            guard = f"({reset})"
-        return (
-            f"assert property (@({_design_clock(design, prop)[1]} {_design_clock(design, prop)[0]}) "
-            f"({guard}) |-> ({body}))"
-        )
+        guards.append(_reset_active_expr(design, prop))
+    if str(prop.get("when") or "").strip():
+        guards.append(_expr("when"))
+    if kind in ("next", "response", "stability"):
+        guards.append(_expr("trigger"))
+    if kind == "cover":
+        guards.append(_expr("expr"))
 
-    if kind == "always":
-        body = map_expr(str(prop["expr"]), {}, "sva", params)
-        if when:
-            body = f"{antecedent(map_expr(when, {}, 'sva', params))} |-> ({body})"
-        elif hist_guard:
-            body = f"({hist_guard}) |-> ({body})"
-        else:
-            body = f"({body})"
-    elif kind == "next":
-        trigger = antecedent(_trigger_full(prop, {}, "sva", params))
-        body = f"{trigger} |=> ({map_expr(str(prop['expr']), {}, 'sva', params)})"
+    antecedent = " && ".join(f"({term})" for term in guards)
+    if kind == "cover":
+        return [antecedent] if antecedent else [_expr("expr")]
+
+    if kind in ("always", "reset_value", "next"):
+        consequent = f"({_expr('expr')})"
     elif kind == "response":
-        mn = int(prop.get("min_delay") or 1)
-        mx = int(prop.get("max_delay") or 1)
-        trigger = antecedent(_trigger_full(prop, {}, "sva", params))
-        body = (
-            f"{trigger} |-> ##[{mn}:{mx}] "
-            f"({map_expr(str(prop['response']), {}, 'sva', params)})"
-        )
+        start, end = int(prop["min_delay"]), int(prop["max_delay"])
+        delay = f"##{start}" if start == end else f"##[{start}:{end}]"
+        consequent = f"{delay} ({_expr('response')})"
     elif kind == "stability":
-        cyc = int(prop.get("cycles") or 1)
-        signal = str(prop["signal"]).strip()
-        rep = f"$stable({signal})" + (f"[*{cyc}]" if cyc > 1 else "")
-        trigger = antecedent(_trigger_full(prop, {}, "sva", params))
-        body = f"{trigger} |=> ({rep})"
+        cycles = int(prop.get("cycles") or 1)
+        consequent = f"$stable({str(prop['signal']).strip()})"
+        if cycles > 1:
+            consequent += f"[*{cycles}]"
     else:
         raise FvError(f"property {prop.get('id')}: unsupported kind {kind!r}")
 
-    clock, edge = _design_clock(design, prop)
-    dis = f"disable iff ({reset}) " if disable else ""
-    return f"assert property (@({edge} {clock}) {dis}({body}))"
+    if not antecedent:
+        return [consequent]
+    implication = "|=>" if kind in ("next", "stability") else "|->"
+    return [antecedent, f"  {implication} {consequent}"]
 
 
 def _sva_checker(contract: dict[str, Any], design: dict[str, Any],
@@ -752,21 +732,24 @@ def _sva_checker(contract: dict[str, Any], design: dict[str, Any],
     used: set[str] = set()
     props = contract.get("properties") or []
     # Assumptions first so a reader sees the environment rules before the checks.
-    for prop in [p for p in props if p.get("role") == "assume"]:
-        name = _unique("fv_" + _sanitize_ident(str(prop["id"])), used)
-        body = _sva_property({**prop, "kind": "always"}, design)
-        body = body.replace("assert property", "assume property", 1)
-        lines.append(f"  // {prop['id']}: {prop.get('title', '')}")
-        lines.append(f"  {name}: {body};")
-        lines.append("")
-    for prop in [p for p in props if p.get("role") != "assume"]:
-        name = _unique("fv_" + _sanitize_ident(str(prop["id"])), used)
-        body = _sva_property(prop, design)
-        lines.append(f"  // {prop['id']}: {prop.get('title', '')}")
-        if prop.get("role") == "cover":
-            lines.append(f"  {name}: {body}")
+    for prop in sorted(props, key=lambda p: p.get("role") != "assume"):
+        pid = str(prop["id"])
+        role = str(prop.get("role") or "assert")
+        label = _unique("fv_" + _sanitize_ident(pid), used)
+        clock, edge = _design_clock(design, prop)
+        sampling = f"@({edge} {clock})"
+        if _disable_default(prop):
+            sampling += f" disable iff ({_reset_active_expr(design, prop)})"
+        comment = f"{pid} [{prop.get('req', '')}] {prop.get('title', '')}".strip()
+        lines.append("  // " + " ".join(comment.split()))
+        lines.append(f"  {label}: {role} property (")
+        lines.append(f"    {sampling}")
+        lines.extend(f"    {line}" for line in _sva_body(prop, design))
+        if role == "assert":
+            message = json.dumps(f"formal-sva: {pid} failed")
+            lines.append(f"  ) else $error({message});")
         else:
-            lines.append(f"  {name}: {body} else $error(\"formal-sva: {prop['id']} failed\");")
+            lines.append("  );")
         lines.append("")
     lines.append("endmodule")
     lines.append("")

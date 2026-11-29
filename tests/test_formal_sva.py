@@ -66,10 +66,11 @@ def _copy_counter(tmp: Path) -> Path:
 def _run_cli(*args: str, cwd: Path | None = None, env: dict | None = None) -> tuple[int, str, str]:
     import os, subprocess
     e = os.environ.copy()
-    # Tests use the checked-in counter approval.  Gate-specific tests can
-    # explicitly opt into the test-only bypass with
-    # env={"FV_ALLOW_MISSING_EXTRACTION_APPROVAL":"1"}.
+    # Extraction approval is legacy/non-blocking. SVA/properties approval is
+    # compulsory in production; tests default to bypass unless a gate-specific
+    # test explicitly removes it.
     e.pop("FV_ALLOW_MISSING_EXTRACTION_APPROVAL", None)
+    e.setdefault("FV_ALLOW_MISSING_SVA_APPROVAL", "1")
     if env:
         e.update(env)
     proc = subprocess.run(
@@ -448,6 +449,12 @@ class CounterIntegrationTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         cls.project = _copy_counter(Path(cls.tmp.name))
         cls.design = cls.project / "formal" / "design.json"
+        rc, out, err = _run_cli("render", "--design", str(cls.design), "--quiet")
+        if rc != 0:
+            raise AssertionError(f"fv.py render failed ({rc}):\n{out}\n{err}")
+        rc, out, err = _run_cli("approve-sva", "--design", str(cls.design), "--reviewer", "test")
+        if rc != 0:
+            raise AssertionError(f"fv.py approve-sva failed ({rc}):\n{out}\n{err}")
         rc, out, err = _run_cli("all", "--design", str(cls.design), "--jobs", "2")
         if rc != 0:
             raise AssertionError(f"fv.py all failed ({rc}):\n{out}\n{err}")
@@ -1355,12 +1362,19 @@ class SpecOnlyIntegrationTests(unittest.TestCase):
             self.assertEqual(rc, 0, out + err)
             shutil.copy(COUNTER / "formal" / "spec" / "requirements.md",
                         formal / "spec" / "requirements.md")
-            shutil.copy(COUNTER / "formal" / "spec" / "extraction_approval.json",
-                        formal / "spec" / "extraction_approval.json")
             shutil.copy(COUNTER / "formal" / "schemas" / "formal_contract.json",
                         formal / "schemas" / "formal_contract.json")
             shutil.copy(COUNTER / "formal" / "regression" / "baseline.json",
                         formal / "regression" / "baseline.json")
+
+            # Compulsory human gate: review generated SVA/properties before run.
+            rc, out, err = _run_cli(
+                "render", "--design", str(formal / "design.json"), "--quiet")
+            self.assertEqual(rc, 0, out + err)
+            rc, out, err = _run_cli(
+                "approve-sva", "--design", str(formal / "design.json"),
+                "--reviewer", "test", "--note", "integration test")
+            self.assertEqual(rc, 0, out + err)
 
             rc, out, err = _run_cli(
                 "all", "--design", str(formal / "design.json"),
@@ -1368,8 +1382,8 @@ class SpecOnlyIntegrationTests(unittest.TestCase):
             self.assertEqual(rc, 0, out + err)
             state = json.loads((formal / "state" / "pipeline.json").read_text())
             self.assertEqual(
-                [s for s in state["steps"]],
-                ["rules", "extract", "contract", "render", "run", "review", "regress"])
+                set(state["steps"]),
+                {"rules", "extract", "contract", "render", "sva_approval", "run", "review", "regress"})
             results = json.loads((formal / "results" / "formal_results.json").read_text())
             self.assertEqual(results["summary"]["overall"], "PASS")
             self.assertEqual(results["backend"]["name"], "yosys")
@@ -1424,6 +1438,12 @@ class PipelineGateTests(unittest.TestCase):
             baseline = project / "formal" / "regression" / "baseline.json"
             before = baseline.read_bytes()
 
+            from fv_render import render as render_sva
+            render_sva(manifest, quiet=True)
+            rc, out, err = _run_cli("approve-sva", "--design", str(project / "formal" / "design.json"),
+                                    "--reviewer", "test")
+            self.assertEqual(rc, 0, out + err)
+
             result = run(manifest, update_baseline=True, quiet=True,
                          backend="yosys", jobs=2)
             self.assertEqual(result["overall"], "FAIL")
@@ -1437,6 +1457,14 @@ class PipelineGateTests(unittest.TestCase):
                                 for f in review["findings"]))
 
             # The explicit exception is the only way to record this baseline.
+            # Strict signoff also requires formal closure; add scoped exceptions
+            # for requirements that are intentionally bounded/covered in this fixture.
+            (project / "formal" / "signoff_exceptions.json").write_text(json.dumps({
+                "exceptions": [
+                    {"id": "REQ-001", "approved": True, "reason": "bounded reset proof accepted in fixture"},
+                    {"id": "REQ-006", "approved": True, "reason": "reachability cover accepted in fixture"},
+                ]
+            }), encoding="utf-8")
             result = run(manifest, update_baseline=True, quiet=True,
                          backend="yosys", jobs=2, allow_review_errors=True)
             self.assertEqual(result["overall"], "PASS", result)
@@ -1470,6 +1498,11 @@ class StandaloneBaselineGateTests(unittest.TestCase):
             baseline = project / "formal" / "regression" / "baseline.json"
             before = baseline.read_bytes()
 
+            rc, out, err = _run_cli("render", "--design", str(design), "--quiet")
+            self.assertEqual(rc, 0, out + err)
+            rc, out, err = _run_cli("approve-sva", "--design", str(design), "--reviewer", "test")
+            self.assertEqual(rc, 0, out + err)
+
             rc, out, err = _run_cli(
                 "regress", "--design", str(design), "--update", "--run",
                 "--jobs", "2")
@@ -1477,6 +1510,12 @@ class StandaloneBaselineGateTests(unittest.TestCase):
             self.assertIn("not updated", out + err)
             self.assertEqual(baseline.read_bytes(), before)
 
+            (project / "formal" / "signoff_exceptions.json").write_text(json.dumps({
+                "exceptions": [
+                    {"id": "REQ-001", "approved": True, "reason": "bounded reset proof accepted in fixture"},
+                    {"id": "REQ-006", "approved": True, "reason": "reachability cover accepted in fixture"},
+                ]
+            }), encoding="utf-8")
             rc, out, err = _run_cli(
                 "regress", "--design", str(design), "--update", "--run",
                 "--jobs", "2", "--allow-review-errors")

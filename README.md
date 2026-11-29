@@ -8,11 +8,11 @@ It is designed to be **spec-traceable**: requirements come from the spec, SVA in
 
 - Extracts reviewable requirements from `spec/spec.md`.
 - Detects SVA/assertions written in the spec and turns them into compulsory `REQ-SVA-*` requirements.
-- Requires human approval of extracted requirements before downstream formal work.
 - Builds a formal contract (`formal_contract.json`) that maps requirements to properties.
+- Requires human review/approval of generated SVA/properties before formal run/signoff.
 - Renders standard SVA + backend harness files.
 - Runs formal checks with **SymbiYosys** (default) or **Yosys** SAT, or a configured command backend.
-- Produces review, questions, reports, and waveform evidence (VCD + SVG) for properties.
+- Produces review, questions, SVA catalog, reports, and waveform evidence (VCD+SVG+GTKW+signals) for properties.
 - Compares results against a committed regression baseline.
 
 ## Prerequisites
@@ -39,25 +39,28 @@ python3 scripts/fv.py init \
 # 2) Extract requirements from spec
 python3 scripts/fv.py extract --design /path/to/project/formal/design.json
 
-# 3) Human reviews formal/spec/requirements.md, then approves extraction
-python3 scripts/fv.py approve-extraction \
-  --design /path/to/project/formal/design.json \
-  --reviewer "<human-name>" \
-  --note "Reviewed extraction"
-
-# 4) Build bundle for contract writing
+# 3) Build bundle for contract writing
 python3 scripts/fv.py prepare --design /path/to/project/formal/design.json
 
-# 5) Write/review formal/schemas/formal_contract.json, then validate
+# 4) Write/review formal/schemas/formal_contract.json, then validate
 python3 scripts/fv.py validate --design /path/to/project/formal/design.json
 
-# 6) Render, run, review, regress (or use the ordered pipeline)
-python3 scripts/fv.py render --design /path/to/project/formal/design.json
-python3 scripts/fv.py run    --design /path/to/project/formal/design.json --backend auto --jobs 4
-python3 scripts/fv.py review --design /path/to/project/formal/design.json
+# 5) Render and generate SVA catalog for human review (no results needed yet)
+python3 scripts/fv.py render  --design /path/to/project/formal/design.json
+python3 scripts/fv.py catalog --design /path/to/project/formal/design.json
+
+# 6) COMPULSORY HUMAN GATE: review SVA/properties, then approve
+python3 scripts/fv.py approve-sva \
+  --design /path/to/project/formal/design.json \
+  --reviewer "<human-name>" \
+  --note "Reviewed generated SVA/properties"
+
+# 7) Run formal, review, regress (or use the ordered pipeline)
+python3 scripts/fv.py run     --design /path/to/project/formal/design.json --backend auto --jobs 4
+python3 scripts/fv.py review  --design /path/to/project/formal/design.json
 python3 scripts/fv.py regress --design /path/to/project/formal/design.json
 
-# One-command ordered flow (after extraction/contract are ready)
+# One-command ordered flow (after contract is ready and SVA approved)
 python3 scripts/fv.py all --design /path/to/project/formal/design.json --backend auto --jobs 4
 ```
 
@@ -76,34 +79,35 @@ The normal flow is:
      - `formal/spec/spec_sva.*` and `spec_sva_requirements.md` when spec contains SVA
    - Spec-authored SVA is compulsory: it becomes `REQ-SVA-*` requirements.
 
-3. **Human approval** (`approve-extraction`) — **compulsory gate**
-   - A human reviews extraction and records approval in `formal/spec/extraction_approval.json`.
-   - Approval includes a canonical requirements digest; stale approvals are rejected.
-   - Pipeline/signoff/regress-update refuse to continue without valid approval.
-
-4. **Prepare** (`prepare`)
+3. **Prepare** (`prepare`)
    - Builds design/interface bundle used for contract writing:
      - `formal/schemas/input_bundle.json`
      - `formal/schemas/design_interface.json`
 
-5. **Contract** (human/LLM writes, then `validate`)
+4. **Contract** (human/LLM writes, then `validate`)
    - `formal/schemas/formal_contract.json` maps requirements to properties.
    - Every requirement needs a disposition: `formalized`, `partially_formalized`, `not_formalizable`, `assumption`, or `out_of_scope`.
    - Spec SVA requirements must map to properties with matching role and `spec_sva_id`.
    - Only explicit human-approved `formal/spec/spec_sva_waivers.json` can waive a compulsory spec SVA.
 
-6. **Render** (`render`)
+5. **Render** (`render`)
    - Generates SVA/harness files under `formal/src/generated/`.
    - Produces `fv_manifest.json` describing rendered properties, clocks/resets/domains.
+
+6. **SVA/properties human approval** (`catalog`, `approve-sva`) — **compulsory gate**
+   - Review generated SVA/properties in `formal/reports/sva_catalog.md` (results not required) and/or `formal/src/generated/*.sv`.
+   - Record approval in `formal/spec/sva_approval.json` with `fv.py approve-sva --design ... --reviewer ...`.
+   - Approval binds to contract+generated SVA digest; stale approvals are rejected before run/signoff.
 
 7. **Run** (`run`)
    - Runs properties through selected backend.
    - Produces `formal/results/formal_results.json`, logs, report, JUnit.
 
-8. **Review / Questions / Waveforms** (`review`, `questions`, `waveforms`)
+8. **Review / Questions / Waveforms / Catalog** (`review`, `questions`, `waveforms`, `catalog`)
    - `review`: checks SVA quality/vacuity/constraint issues.
    - `questions`: reports blocking clarification items.
-   - `waveforms`: always writes both `.vcd` and `.svg` per property in `formal/reports/waveforms/`.
+   - `waveforms`: writes `.vcd/.svg/.gtkw/.signals.json` per property; real traces are verification evidence, synthetic traces are illustrative/`NO_TRACE_AVAILABLE`.
+   - `catalog`: writes `sva_catalog.md/json` describing every SVA, purpose, checks, status, and evidence.
 
 9. **Regress** (`regress`)
    - Compares current results to `formal/regression/baseline.json`.
@@ -114,8 +118,12 @@ The normal flow is:
 ### Spec SVA is compulsory
 If the spec contains SVA/assertions, extraction creates `REQ-SVA-*` requirements. The contract must preserve them (same intent/role) by mapping them to properties with `spec_sva_id`. Do not silently drop, weaken, or convert assert/assume/cover.
 
-### Human extraction approval is compulsory
-Downstream commands require `formal/spec/extraction_approval.json` with valid reviewer/timestamp and matching canonical requirements digest. This prevents stale or unreviewed extraction from flowing into formal signoff.
+### Generated SVA/properties approval is compulsory
+Before formal run/signoff, a human must review generated SVA/properties and record `formal/spec/sva_approval.json`. The SVA catalog (`formal/reports/sva_catalog.md`) can be generated without results for this review. Approval binds to the contract+generated SVA digest; stale approvals are rejected.
+
+### Signoff semantics
+- `signoff_ready`: execution/bounded verification gates passed (no unresolved mandatory obligations, no blocking review/regression, no failing assumptions).
+- `strict_signoff_ready` / `formal_closure_ready`: stricter closure gate. Requires full proof closure for formalized requirements, or explicit scoped approved exceptions in `formal/signoff_exceptions.json`. Bounded `BMC_PASS` alone is not formal closure.
 
 ### Multi-clock/reset domains
 Contracts can declare:
@@ -127,12 +135,15 @@ Contracts can declare:
 Render/run bind each property to its declared domain. CDC/metastability/MTBF/analog timing are out of scope unless explicitly modeled.
 
 ### Waveform evidence
-For each property, the skill emits **both**:
+For each property, the skill emits:
 
 - `formal/reports/waveforms/<PROP>.vcd`
 - `formal/reports/waveforms/<PROP>.svg`
+- `formal/reports/waveforms/<PROP>.gtkw` (GTKWave save, best-effort preselected signals)
+- `formal/reports/waveforms/<PROP>.signals.json` (signals of interest + CEX summary)
+- `formal/reports/waveforms/index.json`
 
-Real backend traces are used when available; otherwise a clearly labeled synthetic sanity VCD is generated so evidence always includes VCD+snapshot.
+Real backend traces are used when available. If no real trace is available, the skill still emits a labeled synthetic VCD/SVG for debug convenience, but marks it `illustrative` / `NO_TRACE_AVAILABLE` (not verification trace evidence).
 
 ## Project artifacts (target project)
 
@@ -153,7 +164,8 @@ A typical target project gets:
       spec_sva_import.json          # contract import candidates
       spec_sva_requirements.md      # compulsory REQ-SVA requirements
       spec_sva_waivers.json         # human-approved SVA waivers (only when needed)
-      extraction_approval.json      # compulsory human approval
+      extraction_approval.json      # legacy extraction approval (optional)
+      sva_approval.json             # compulsory generated SVA/properties approval
     schemas/
       input_bundle.json             # prepare output
       design_interface.json         # prepare output
@@ -165,8 +177,10 @@ A typical target project gets:
     reports/
       report.md / report.json
       junit.xml
+      sva_catalog.md / .json
       sva_review.md / .json
       questions.md / .json
+      waveforms/
       waveforms/                    # PRP-XXX.vcd + PRP-XXX.svg
     regression/
       baseline.json
@@ -220,6 +234,12 @@ python3 scripts/fv.py run --design ... --backend symbiyosys --jobs 2
 
 # Generate waveform evidence from existing results
 python3 scripts/fv.py waveforms --design /path/to/project/formal/design.json
+
+# Generate human-readable SVA catalog (review before approval)
+python3 scripts/fv.py catalog --design /path/to/project/formal/design.json
+
+# Approve generated SVA/properties after human review
+python3 scripts/fv.py approve-sva --design /path/to/project/formal/design.json --reviewer "<human-name>"
 
 # See pipeline state
 python3 scripts/fv.py status --design /path/to/project/formal/design.json

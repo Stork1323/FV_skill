@@ -131,16 +131,22 @@ def _norm_expr(value: Any) -> str:
     return re.sub(r"\s+", "", str(value or "")).lower()
 
 
-def property_obligation(prop: dict[str, Any]) -> str:
-    """The verification obligation a property discharges.
+def _is_tautology_expr(expr: str) -> bool:
+    n = _norm_expr(expr)
+    if n in {"1", "1'b1", "true"}:
+        return True
+    # trivial equalities like x==x
+    m = re.fullmatch(r"(.+)==\1", n)
+    return bool(m)
 
-    The mapping is deliberately explicit.  A cover is reachability evidence, an
-    assumption is an environment obligation, and only an assertion can
-    discharge a safety or bounded-response obligation.
+
+def property_obligation(prop: dict[str, Any]) -> str:
+    """Independent verification obligation inferred from role/kind.
+
+    Declared metadata must match this derivation; it is never trusted as an
+    override.  This prevents a DUT assertion from being mislabeled as an
+    environment/reachability obligation.
     """
-    explicit = str(prop.get("obligation") or "")
-    if explicit:
-        return explicit
     role = str(prop.get("role") or "")
     kind = str(prop.get("kind") or "")
     if role == "assume":
@@ -155,11 +161,10 @@ def property_obligation(prop: dict[str, Any]) -> str:
 
 
 def property_owner(prop: dict[str, Any]) -> str:
-    explicit = str(prop.get("owner") or "")
-    if explicit:
-        return explicit
-    return "environment" if prop.get("role") == "assume" else (
-        "verification" if prop.get("role") == "cover" else "dut")
+    """Independent owner inferred from role. Declared owner must match."""
+    role = str(prop.get("role") or "")
+    return "environment" if role == "assume" else (
+        "verification" if role == "cover" else "dut")
 
 
 def _section_span(spec_text: str, section: str) -> tuple[int, int, bool]:
@@ -871,6 +876,9 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
             else:
                 validate_expr(str(prop.get("expr")), interface, r, f"{where}.expr",
                               allow_history=(kind != "reset_value"))
+                if role == "assert" and _is_tautology_expr(str(prop.get("expr") or "")):
+                    r.warn("EXPR_TAUTOLOGY", where,
+                           "assertion expression is tautological/trivial; it cannot constrain DUT behavior")
         elif kind in ("next", "response", "stability"):
             if not str(prop.get("trigger") or "").strip():
                 r.error("PROP_FIELD", where, f"kind {kind} needs `trigger`")

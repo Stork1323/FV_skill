@@ -73,7 +73,7 @@ class SignoffBindingTests(unittest.TestCase):
             self.assertIn("REQ-1", signoff["exceptions_applied"])
 
     def test_stale_results_binding_rejected(self):
-        results = {"contract": {"sha256": "old"}, "properties": [{"id": "P1", "status": "PROVEN", "config": {"backend": "yosys"}, "artifact_hashes": {"contract_sha256": "old"}}], "run_id": "r1"}
+        results = {"contract": {"sha256": "old"}, "properties": [{"id": "P1", "status": "PROVEN", "config": {"backend": "yosys"}, "artifact_hashes": {"contract_sha256": "old"}, "run_id": "r1"}], "run_id": "r1"}
         errs = check_results_binding(results)
         self.assertEqual(errs, [])
         results2 = {"contract": {}, "properties": []}

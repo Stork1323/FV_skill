@@ -136,13 +136,15 @@ def _read_command(harness: dict[str, Any], files: list[Path]) -> str:
 
 def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
               depth: int, files: list[Path], cfg: dict[str, Any],
-              top: str | None = None) -> str:
+              top: str | None = None, multiclock: bool = False) -> str:
     formal = harness.get("formal") or {}
     engine = str(cfg.get("engine") or formal.get("sby_engine") or "smtbmc")
-    lines = [
+    options = [
         "[options]",
         f"mode {mode}",
         f"depth {depth}",
+    ]
+    lines = options + [
         "",
         "[engines]",
         engine,
@@ -150,7 +152,12 @@ def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
         "[script]",
         _read_command(harness, files),
         f"prep -top {top or prop['top']} -flatten",
-        "async2sync",
+    ]
+    # async2sync can distort multi-clock behavior. For multi-clock/per-domain
+    # checks, omit it; this is not CDC/RDC closure.
+    if not multiclock:
+        lines.append("async2sync")
+    lines += [
         "memory_map",
         "opt -fast",
         "",
@@ -272,8 +279,13 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
         files = harness_files(harness, prop) + [wrapper]
         sby_mode = "cover" if cover else ("prove" if ind else "bmc")
         sby_file = build / f"{phase}.sby"
+        design_clocks = design.get("clocks") or []
+        prop_clock = prop.get("clock") or (design.get("clock") or {}).get("signal")
+        default_clock = (design.get("clock") or {}).get("signal")
+        multiclock = bool(len(design_clocks) > 1 or prop.get("clock_domain") or
+                          (prop_clock and default_clock and str(prop_clock) != str(default_clock)))
         write_text(sby_file, _sby_text(harness, prop, sby_mode, actual_depth, files, cfg,
-                                       top=phase_top))
+                                       top=phase_top, multiclock=multiclock))
         if not quiet:
             eprint(f"[{pid}] sby {phase} mode={sby_mode} depth={actual_depth}")
         res = run_cmd(["sby", "-f", str(sby_file)], cwd=build, timeout_s=actual_timeout)

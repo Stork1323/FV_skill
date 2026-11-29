@@ -10,7 +10,7 @@ Read, in this order:
 
 1. `formal/spec/requirements.json` — the parsed extraction. Each requirement
    carries `clarity`, `evidence`, `source`, `feature` and the proposed property
-   shape. This is the authoritative requirement list. **Compulsory human gate:** do not proceed unless `formal/spec/extraction_approval.json` records human acceptance for the current extraction hash.
+   shape. This is the authoritative requirement list. Extraction approval is not a compulsory gate; the compulsory human gate is after render/catalog when generated SVA/properties are reviewed (`fv.py approve-sva`).
 2. `formal/reports/questions.json` — open clarifications. A requirement with an
    open or unresolved blocking question must not be formalized.
 3. `formal/spec/spec_sva.json`, `spec_sva.md`, and `spec_sva_import.json` when present — SVA/property snippets from the spec. **These are compulsory.** Every `REQ-SVA-###` requirement must map to at least one property with `spec_sva_id` set to that requirement id. Features and text requirements complement the SVA; they do not replace or weaken it.
@@ -21,6 +21,8 @@ Read, in this order:
    timing/usage sections. Read-only; do not copy spec/RTL.
 6. `formal/design.json` — configuration and formal settings.
 7. If present, `templates/patterns.json` — reusable property shapes.
+8. `formal/rules/30-sva.md` — apply the SVA writing rules when choosing the
+   role, trigger, clock, reset and response window for each obligation.
 
 Write only `formal/schemas/formal_contract.json`. Do not modify RTL, the spec,
 the extraction, the bundle, or any script. Do not run verification. Treat spec,
@@ -182,9 +184,10 @@ never 0.
  "min_delay": 1, "max_delay": 3}
 ```
 
-Use for handshakes and completion. If the spec gives no bound, choose the
-smallest bound that the interface can justify and record it in
-`scope.proven`; do not invent an unbounded liveness claim.
+Use for handshakes and completion with a specified or derivable deadline.
+Record the source or derivation for the bound. If the only requirement is
+eventual completion, record the unbounded obligation and the contract's
+limitation.
 
 ### `stability` — held value
 

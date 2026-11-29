@@ -11,9 +11,15 @@ def _has(cmd: str) -> bool:
     return shutil.which(cmd) is not None
 
 
-def _run(*args: str, cwd: Path | None = None) -> subprocess.CompletedProcess:
+def _run(*args: str, cwd: Path | None = None, env: dict | None = None) -> subprocess.CompletedProcess:
+    import os
+    e = os.environ.copy()
+    e.setdefault("FV_ALLOW_MISSING_SVA_APPROVAL", "1")
+    e.pop("FV_ALLOW_MISSING_EXTRACTION_APPROVAL", None)
+    if env:
+        e.update(env)
     return subprocess.run([sys.executable, str(SCRIPTS / "fv.py"), *args],
-                          cwd=str(cwd or SKILL), capture_output=True, text=True)
+                          cwd=str(cwd or SKILL), capture_output=True, text=True, env=e)
 
 
 def _copy_counter(dst: Path) -> Path:
