@@ -18,6 +18,16 @@ The monitor style is deliberately simple and uniform:
   is high, so there is no need to reset them.
 * trigger/delay registers are gated by the armed signal, and therefore flush
   during reset before any check can observe them.
+* a history reference (prev/rose/fell/stable) needs a valid previous sample
+  only in the cycle where it is *evaluated*.  Activation conditions (``when``
+  and ``trigger``; ``when``/``expr`` for always/cover/assume) are gated by
+  ``fv_hist_valid``; consequents evaluated one or more cycles after an armed
+  trigger already have a valid sample and are never gated.  The native SVA
+  uses the same rule with an explicit ``fv_past_valid_*`` register, so the two
+  artifacts are checked under identical activation conditions.
+* every assertion with an activation condition gets an auxiliary
+  ``ACT-*`` cover (unless an explicit cover already states the same
+  condition), so a vacuous pass is visible on every backend.
 
 Only top-level ports and resolved parameters are in scope, so the renderer is
 design-independent.
@@ -199,9 +209,17 @@ def _reset_cycles(design: dict[str, Any], prop: dict[str, Any] | None = None) ->
                (design.get("reset") or {}).get("cycles") or 2)
 
 
+def _expr_view(interface: dict[str, Any]) -> dict[str, Any]:
+    """Interface as seen by expressions: real ports plus spec models."""
+    models = interface.get("models") or []
+    if not models:
+        return interface
+    return {**interface, "ports": list(interface.get("ports") or []) + list(models)}
+
+
 def _signal_info(signal: str, interface: dict[str, Any], where: str) -> dict[str, Any]:
     v = Validation()
-    info = arg_type(signal, interface, v, where)
+    info = arg_type(signal, _expr_view(interface), v, where)
     if info is None or v.errors:
         detail = "; ".join(str(e) for e in v.errors) or "unknown signal"
         raise FvError(f"{where}: {detail}")
@@ -333,39 +351,350 @@ def _disable_default(prop: dict[str, Any]) -> bool:
     return bool(prop.get("disable_reset", True))
 
 
+def _has_history(expr: Any) -> bool:
+    text = str(expr or "")
+    if not text.strip():
+        return False
+    return any(name in HISTORY_FUNCS for name, _arg, _s, _e in find_calls(text))
+
+
 def _uses_history(prop: dict[str, Any]) -> bool:
-    """Whether the property reads a value from a previous cycle.
+    """Whether the property needs history registers at all.
 
     ``stability`` uses a history register even though its expression has no
     history function.  Only actual history-dependent functions create a
     previous-cycle dependency; pure combinational helpers such as onehot()
-    and onehot0() must not add history gating.
+    and onehot0() must not add history registers.
     """
     if prop.get("kind") == "stability":
         return True
-    for key in ("when", "trigger", "expr", "response"):
-        expr = str(prop.get(key) or "")
-        if not expr:
-            continue
-        if any(name in HISTORY_FUNCS for name, _arg, _s, _e in find_calls(expr)):
-            return True
-    return False
+    return any(_has_history(prop.get(key)) for key in ("when", "trigger", "expr", "response"))
+
+
+def _activation_keys(prop: dict[str, Any]) -> tuple[str, ...]:
+    """Fields evaluated in the activation (antecedent) cycle."""
+    kind = str(prop.get("kind") or "")
+    if kind in ("next", "response", "stability"):
+        return ("when", "trigger")
+    if kind == "reset_value":
+        return ()
+    return ("when", "expr")
+
+
+def _activation_uses_history(prop: dict[str, Any]) -> bool:
+    """Whether a history reference is evaluated in the activation cycle.
+
+    Only then does the activation need a valid previous sample.  A ``prev()``
+    in the consequent of ``next``/``response`` (or the implicit history of
+    ``stability``) is read one or more cycles after an armed trigger, so the
+    previous sample is always valid and the trigger must not be suppressed --
+    otherwise the first cycle after reset release is never checked.
+    """
+    return any(_has_history(prop.get(key)) for key in _activation_keys(prop))
+
+
+def _clock_tag(clock: str, edge: str) -> str:
+    return _sanitize_ident(f"{clock}_{'n' if edge == 'negedge' else 'p'}")
+
+
+def _past_valid_name(clock: str, edge: str) -> str:
+    return f"fv_past_valid_{_clock_tag(clock, edge)}"
+
+
+def _reset_inactive_expr(design: dict[str, Any], prop: dict[str, Any] | None = None) -> str:
+    signal, active, _ = _design_reset(design, prop)
+    return signal if active == "low" else f"!{signal}"
 
 
 def _sva_history_guard(prop: dict[str, Any], design: dict[str, Any]) -> str:
-    """Skip the first evaluation cycle (and the first cycle after reset).
+    """Native-SVA equivalent of the monitor's ``fv_hist_valid``.
 
-    The monitor has an explicit ``fv_hist_valid`` register; standard SVA has no
-    harness signal, so the equivalent condition is expressed with ``$past``.
+    ``$past(1'b1)`` is not a first-cycle guard: by IEEE 1800 the default sampled
+    value of a constant is the constant itself.  The checker therefore owns an
+    explicit ``fv_past_valid_<clock>`` register (0 on the first tick, 1 after).
+    With reset disabling, the previous sample must also be outside reset,
+    exactly like the monitor's ``fv_hist_valid <= fv_armed``.
     """
-    if not _uses_history(prop):
+    if not _activation_uses_history(prop):
         return ""
-    parts = ["$past(1'b1)"]
+    clock, edge = _design_clock(design, prop)
+    parts = [_past_valid_name(clock, edge)]
     if _disable_default(prop):
-        signal, active, _ = _design_reset(design, prop)
-        reset_inactive = signal if active == "low" else f"!{signal}"
-        parts.append(f"$past({reset_inactive})")
+        parts.append(f"$past({_reset_inactive_expr(design, prop)})")
     return " && ".join(parts)
+
+
+def _sync_reset_value(prop: dict[str, Any], design: dict[str, Any]) -> bool:
+    if prop.get("kind") != "reset_value":
+        return False
+    _sig, _active, kind = _design_reset(design, prop)
+    return kind == "sync"
+
+
+def _needs_past_valid(prop: dict[str, Any], design: dict[str, Any]) -> bool:
+    return bool(_sva_history_guard(prop, design)) or _sync_reset_value(prop, design)
+
+
+def min_depth(prop: dict[str, Any], reset_cycles: int) -> int:
+    """Smallest BMC depth at which the property's check can fire at least once.
+
+    Steps are numbered 1..depth; reset is forced for steps 1..reset_cycles and
+    the first armed step is reset_cycles + 1.  A history reference in the
+    activation needs one more armed step before it can fire.
+    """
+    kind = str(prop.get("kind") or "")
+    role = str(prop.get("role") or "assert")
+    base = int(reset_cycles) + 1
+    extra = 1 if _activation_uses_history(prop) else 0
+    if role in ("cover", "assume") or kind in ("always", "cover"):
+        return base + extra
+    if kind == "reset_value":
+        return base
+    if kind == "next":
+        return base + 1 + extra
+    if kind == "response":
+        return base + int(prop.get("max_delay") or 1) + extra
+    if kind == "stability":
+        return base + int(prop.get("cycles") or 1) + extra
+    return base + extra
+
+
+def depth_error(prop: dict[str, Any], depth: int, reset_cycles: int) -> str | None:
+    """Explain why ``depth`` cannot check ``prop`` (None when it can).
+
+    Every path that executes a property (render, every backend, a ``--depth``
+    override) must apply this same rule to the *effective* depth.
+    """
+    need = min_depth(prop, reset_cycles)
+    if int(depth) < need:
+        return (f"property {prop.get('id')}: effective depth {depth} is too small for kind "
+                f"{prop.get('kind')} (needs >= {need} with reset_cycles={reset_cycles}); "
+                "the check could never fire, so a pass would be vacuous")
+    return None
+
+
+def reset_plan_mode(contract_or_scope: dict[str, Any] | None) -> str:
+    """Normalized ``scope.reset_plan`` mode: ``free`` (default) or ``initial_only``.
+
+    Accepted spellings: a string, ``{"mode": ...}``, or a list of plan items
+    where one item carries ``mode``.  ``free``: after the initial
+    ``reset_cycles`` the reset is an unconstrained input in BMC and induction.
+    ``initial_only``: reset is applied once and then held inactive.
+    """
+    obj = contract_or_scope or {}
+    plan = obj.get("reset_plan") if "reset_plan" in obj else (obj.get("scope") or {}).get("reset_plan")
+    mode: Any = None
+    if isinstance(plan, str):
+        mode = plan
+    elif isinstance(plan, dict):
+        mode = plan.get("mode")
+    elif isinstance(plan, list):
+        for item in plan:
+            if isinstance(item, dict) and item.get("mode"):
+                mode = item.get("mode")
+                break
+            if isinstance(item, str):
+                mode = item
+                break
+    mode = str(mode or "free").strip().lower()
+    if mode not in RESET_PLAN_MODES:
+        raise FvError(f"scope.reset_plan mode {mode!r} is not one of {sorted(RESET_PLAN_MODES)}")
+    return mode
+
+
+RESET_PLAN_MODES = {"free", "initial_only"}
+
+
+def declared_clock_set(design: dict[str, Any]) -> list[tuple[str, str]]:
+    """Distinct (signal, edge) pairs declared by the contract design."""
+    out: list[tuple[str, str]] = []
+    entries = [design.get("clock") or {}] + [c for c in design.get("clocks") or []
+                                              if isinstance(c, dict)]
+    for c in entries:
+        sig = str(c.get("signal") or "")
+        if not sig:
+            continue
+        key = (sig, str(c.get("edge") or "posedge"))
+        if key not in out:
+            out.append(key)
+    return out
+
+
+def is_multiclock(design: dict[str, Any]) -> bool:
+    return len(declared_clock_set(design)) > 1
+
+
+# -- clock / reset domains -----------------------------------------------------------------------
+
+def clock_entries(design: dict[str, Any]) -> list[dict[str, Any]]:
+    """Declared clocks (design.clocks plus design.clock), normalized.
+
+    Each entry: name, signal, edge, domain and, for a derived synchronous
+    clock, source (name), source_signal and divide_by.
+    """
+    raw = [c for c in design.get("clocks") or [] if isinstance(c, dict)]
+    primary = design.get("clock") or {}
+    if primary.get("signal") and not any(str(c.get("signal")) == str(primary["signal"])
+                                         for c in raw):
+        raw.insert(0, primary)
+    out: list[dict[str, Any]] = []
+    for c in raw:
+        sig = str(c.get("signal") or "")
+        if not sig:
+            continue
+        out.append({
+            "name": str(c.get("name") or sig),
+            "signal": sig,
+            "edge": str(c.get("edge") or "posedge"),
+            "domain": str(c.get("domain") or c.get("name") or sig),
+            "source": c.get("source"),
+            "divide_by": c.get("divide_by"),
+        })
+    for c in out:
+        if c.get("source"):
+            src = find_clock(out, c["source"])
+            c["source_signal"] = src["signal"] if src else None
+    return out
+
+
+def find_clock(entries: list[dict[str, Any]], key: Any) -> dict[str, Any] | None:
+    if not key:
+        return None
+    key = str(key)
+    for c in entries:
+        if key in (c.get("name"), c.get("signal")):
+            return c
+    for c in entries:
+        if key == c.get("domain"):
+            return c
+    return None
+
+
+def derived_clocks(design: dict[str, Any]) -> list[dict[str, Any]]:
+    return [c for c in clock_entries(design) if c.get("source") and c.get("divide_by")]
+
+
+def reset_entries(design: dict[str, Any]) -> list[dict[str, Any]]:
+    """Every declared reset (design.resets plus design.reset), each bound to its clock."""
+    clocks = clock_entries(design)
+    raw = [r for r in design.get("resets") or [] if isinstance(r, dict)]
+    primary = design.get("reset") or {}
+    if primary.get("signal") and not any(str(r.get("signal")) == str(primary["signal"])
+                                         for r in raw):
+        raw.insert(0, primary)
+    default_cycles = int(design.get("reset_cycles") or primary.get("cycles") or 2)
+    out: list[dict[str, Any]] = []
+    for r in raw:
+        sig = str(r.get("signal") or "")
+        if not sig:
+            continue
+        clk = (find_clock(clocks, r.get("clock")) or find_clock(clocks, r.get("domain"))
+               or (clocks[0] if clocks else None))
+        out.append({
+            "name": str(r.get("name") or sig),
+            "signal": sig,
+            "active": str(r.get("active") or "low"),
+            "kind": str(r.get("kind") or "unknown"),
+            "cycles": int(r.get("cycles") or default_cycles),
+            "domain": str(r.get("domain") or (clk or {}).get("domain") or ""),
+            "clock_signal": (clk or {}).get("signal"),
+            "clock_edge": (clk or {}).get("edge", "posedge"),
+            "release_after": _as_name_list(r.get("release_after")),
+        })
+    # Resolve release_after names (reset name or signal) to signals.
+    by_key: dict[str, str] = {}
+    for e in out:
+        by_key.setdefault(e["name"], e["signal"])
+        by_key.setdefault(e["signal"], e["signal"])
+    for e in out:
+        resolved = []
+        for key in e["release_after"]:
+            sig = by_key.get(key)
+            if sig is None:
+                raise FvError(f"reset {e['name']!r}: release_after names unknown reset {key!r}")
+            if sig != e["signal"] and sig not in resolved:
+                resolved.append(sig)
+        e["release_after"] = resolved
+    return out
+
+
+def _as_name_list(value: Any) -> list[str]:
+    if value is None or value == "":
+        return []
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, (list, tuple)):
+        return [str(v) for v in value if str(v)]
+    return [str(value)]
+
+
+def reset_release_steps(design: dict[str, Any]) -> dict[str, int]:
+    """Single-clock release step of every reset (active for steps 1..N).
+
+    A reset with ``release_after`` is released at its own edge only after its
+    own ``cycles`` AND after every listed reset has been released (registered:
+    one edge later than the latest prerequisite).
+    """
+    entries = {e["signal"]: e for e in reset_entries(design)}
+    done: dict[str, int] = {}
+
+    def visit(sig: str, stack: tuple[str, ...]) -> int:
+        if sig in done:
+            return done[sig]
+        if sig in stack:
+            raise FvError("reset release_after order has a cycle: " + " -> ".join(stack + (sig,)))
+        e = entries[sig]
+        steps = int(e["cycles"])
+        for dep in e.get("release_after") or []:
+            steps = max(steps, visit(dep, stack + (sig,)) + 1)
+        done[sig] = steps
+        return steps
+
+    for sig in entries:
+        visit(sig, ())
+    return done
+
+
+def _reset_entry_active(entry: dict[str, Any]) -> str:
+    return f"!{entry['signal']}" if entry["active"] == "low" else entry["signal"]
+
+
+def is_cross_domain(prop: dict[str, Any]) -> bool:
+    return str(prop.get("kind") or "") == "response" and bool(
+        prop.get("response_domain") or prop.get("response_clock"))
+
+
+def response_target(design: dict[str, Any], prop: dict[str, Any]) -> dict[str, Any] | None:
+    """Destination clock/reset of a cross-domain response (None when same-domain)."""
+    if not is_cross_domain(prop):
+        return None
+    clocks = clock_entries(design)
+    clk = (find_clock(clocks, prop.get("response_clock"))
+           or find_clock(clocks, prop.get("response_domain")))
+    if clk is None:
+        raise FvError(f"property {prop.get('id')}: response destination "
+                      f"{prop.get('response_domain') or prop.get('response_clock')!r} "
+                      "is not a declared clock/domain")
+    resets = reset_entries(design)
+    rst = None
+    if prop.get("response_reset"):
+        rst = next((r for r in resets if prop["response_reset"] in (r["name"], r["signal"])), None)
+    if rst is None:
+        rst = next((r for r in resets if r["domain"] == clk["domain"]), None)
+    if rst is None:
+        rst = next((r for r in resets if r["clock_signal"] == clk["signal"]), None)
+    if rst is None:
+        raise FvError(f"property {prop.get('id')}: no reset is declared for the response "
+                      f"domain {clk['domain']!r}")
+    src_clock, _src_edge = _design_clock(design, prop)
+    if src_clock == clk["signal"]:
+        raise FvError(f"property {prop.get('id')}: response domain must differ from the "
+                      "property's own domain")
+    return {
+        "domain": clk["domain"], "clock": clk["signal"], "edge": clk["edge"],
+        "reset": rst["signal"], "reset_active": rst["active"],
+        "reset_active_expr": _reset_entry_active(rst),
+    }
 
 
 def _history_valid_lines(arm: str, clock: str, edge: str) -> str:
@@ -378,9 +707,125 @@ def _history_valid_lines(arm: str, clock: str, edge: str) -> str:
 
 # -- monitor modules -----------------------------------------------------------------------------
 
-def _monitor_header(name: str, interface: dict[str, Any], cover: bool) -> str:
+# -- spec models -----------------------------------------------------------------------------------
+
+MODEL_FIELDS = ("when", "trigger", "expr", "response", "signal")
+
+
+def resolve_models(contract: dict[str, Any], design: dict[str, Any],
+                   interface: dict[str, Any]) -> list[dict[str, Any]]:
+    """Contract ``models`` with widths, clock and reset resolved (contract order)."""
+    from fv_contract import _param_env, resolve_model_width
+
+    env = _param_env(interface)
+    env.update({k: int(v) for k, v in (design.get("parameters") or {}).items()
+                if isinstance(v, int)})
+    out: list[dict[str, Any]] = []
+    for m in contract.get("models") or []:
+        if not isinstance(m, dict) or not m.get("name"):
+            continue
+        width = resolve_model_width(m.get("width"), env)
+        if not isinstance(width, int) or width < 1:
+            raise FvError(f"model {m.get('name')}: cannot resolve width {m.get('width')!r}")
+        clock, edge = _design_clock(design, m)
+        rsig, ractive, rkind = _design_reset(design, m)
+        out.append({
+            "name": str(m["name"]),
+            "width": width,
+            "clock": clock,
+            "edge": edge,
+            "domain": m.get("domain"),
+            "reset": rsig,
+            "reset_active": ractive,
+            "reset_kind": rkind,
+            "reset_value": str(m.get("reset_value", 0)),
+            "next": str(m.get("next") or ""),
+            "description": " ".join(str(m.get("description") or "").split()),
+        })
+    return out
+
+
+def _model_pseudo_ports(models: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{"name": m["name"], "direction": "model", "width": m["width"],
+             "dims": [f"[{m['width'] - 1}:0]"] if m["width"] > 1 else [], "signed": False}
+            for m in models]
+
+
+def models_used(texts: list[str], models: list[dict[str, Any]]) -> list[str]:
+    """Models referenced by the texts, closed over model next-state dependencies."""
+    from fv_contract import expr_identifiers
+
+    by_name = {m["name"]: m for m in models}
+    todo = [i for t in texts for i in expr_identifiers(str(t or "")) if i in by_name]
+    seen: set[str] = set()
+    while todo:
+        name = todo.pop()
+        if name in seen:
+            continue
+        seen.add(name)
+        todo.extend(i for i in expr_identifiers(by_name[name]["next"]) if i in by_name)
+    return [m["name"] for m in models if m["name"] in seen]
+
+
+def _prop_texts(prop: dict[str, Any]) -> list[str]:
+    return [str(prop.get(k) or "") for k in MODEL_FIELDS]
+
+
+def _model_lines(names: list[str], design: dict[str, Any], interface: dict[str, Any]) -> list[str]:
+    """Declarations and update logic of the named spec models.
+
+    Every model is a register updated on each edge of its clock: reset_value
+    while its reset is active (asynchronously for an async reset), else
+    ``next`` over the current sampled values.  History functions inside
+    ``next`` read a register sampled on every edge of the model's clock.  The
+    same text is used in the native SVA checker and in every monitor.
+    """
+    models = [m for m in interface.get("model_defs") or [] if m["name"] in set(names)]
+    if not models:
+        return []
+    params = design.get("parameters") or {}
+    lines: list[str] = []
+    for m in models:
+        dims = f"[{m['width'] - 1}:0] " if m["width"] > 1 else ""
+        lines.append(f"  // spec model: {m['description']}")
+        lines.append(f"  logic {dims}{m['name']};")
+    for m in models:
+        hist = _collect_history([m["next"]], interface)
+        used: set[str] = set()
+        for entry in hist.values():
+            entry["name"] = _unique(f"fv_mh_{m['name']}_{_sanitize_ident(entry['arg'])}", used)
+            lines.append(_history_decl(entry))
+        hb = _history_block(hist, m["clock"], m["edge"], None)
+        if hb:
+            lines.append(hb)
+        rv = substitute_params(m["reset_value"], params)
+        nxt = map_expr(m["next"], hist, "monitor", params)
+        active = f"!{m['reset']}" if m["reset_active"] == "low" else m["reset"]
+        sens = f"{m['edge']} {m['clock']}"
+        if m["reset_kind"] == "async":
+            sens += f" or {'negedge' if m['reset_active'] == 'low' else 'posedge'} {m['reset']}"
+        lines += [
+            f"  initial {m['name']} = {rv};",
+            f"  always_ff @({sens}) begin",
+            f"    if ({active}) {m['name']} <= {rv};",
+            f"    else {m['name']} <= ({nxt});",
+            "  end",
+        ]
+    return lines
+
+
+def _model_section(props: list[dict[str, Any]], design: dict[str, Any],
+                   interface: dict[str, Any]) -> list[str]:
+    texts = [t for p in props for t in _prop_texts(p)]
+    return _model_lines(models_used(texts, interface.get("model_defs") or []), design, interface)
+
+
+def _monitor_header(name: str, interface: dict[str, Any], cover: bool,
+                    oracle: bool = False) -> str:
     ports = ["  " + _port_decl(p, "input") for p in interface.get("ports") or []]
     ports.append("  input logic fv_start")
+    if oracle:
+        ports.append("  input logic fv_pick")
     if cover:
         ports.append("  output logic fv_cover")
     return f"module {name} (\n" + ",\n".join(ports) + "\n);"
@@ -421,24 +866,28 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
     params = design.get("parameters") or {}
     history = _history_for_prop(prop, interface)
     uses_history = _uses_history(prop)
+    act_hist = _activation_uses_history(prop)
     arm = "fv_armed" if _disable_default(prop) else "fv_start"
     lines = [
         f"// {pid}: {prop.get('title', '')}",
         f"// kind={kind} req={prop.get('req', '')}",
         _monitor_header(module, interface, False),
+        *_model_section([prop], design, interface),
         _common_arm_lines(design, prop),
     ]
     for entry in history.values():
         lines.append(_history_decl(entry))
-    if uses_history:
+    if act_hist:
         lines.append(_history_valid_lines(arm, clock, edge))
     hist_block = _history_block(history, clock, edge, arm if uses_history else None)
     if hist_block:
         lines.append(hist_block)
+    # Only the activation cycle needs a valid previous sample.
+    hist_gate = " && fv_hist_valid" if act_hist else ""
 
     if kind == "always":
         when = str(prop.get("when") or "").strip()
-        cond = arm + (" && fv_hist_valid" if uses_history else "")
+        cond = arm + hist_gate
         if when:
             cond += f" && ({map_expr(when, history, 'monitor', params)})"
         expr = map_expr(str(prop["expr"]), history, "monitor", params)
@@ -448,8 +897,19 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
 
     elif kind == "reset_value":
         when = str(prop.get("when") or "").strip()
-        cond = "fv_rst_armed" + (f" && ({map_expr(when, history, 'monitor', params)})" if when else "")
+        when_cond = f" && ({map_expr(when, history, 'monitor', params)})" if when else ""
         expr = map_expr(str(prop["expr"]), history, "monitor", params)
+        if _sync_reset_value(prop, design):
+            # Synchronous reset: the value is due one edge after reset was
+            # sampled active (SVA: fv_past_valid && $past(reset) |-> expr).
+            reset = _reset_active_expr(design, prop)
+            lines.append("  logic fv_rst_d1;")
+            lines.append("  initial fv_rst_d1 = 1'b0;")
+            lines.append(f"  always_ff @({edge} {clock}) fv_rst_d1 <= fv_start && ({reset});")
+            cond = "fv_start && fv_rst_d1" + when_cond
+        else:
+            # Asynchronous reset: the value holds while reset is active.
+            cond = "fv_rst_armed" + when_cond
         lines.append("  always @* begin")
         lines.append(f"    if ({cond}) assert({expr});")
         lines.append("  end")
@@ -457,14 +917,13 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
     elif kind == "next":
         trigger = _trigger_full(prop, history, "monitor", params)
         expr = map_expr(str(prop["expr"]), history, "monitor", params)
-        hist_gate = " && fv_hist_valid" if uses_history else ""
         lines.append("  logic fv_trig_d1;")
         lines.append("  initial fv_trig_d1 = 1'b0;")
         lines.append(f"  always_ff @({edge} {clock}) begin")
         lines.append(f"    fv_trig_d1 <= ({arm}){hist_gate} && ({trigger});")
         lines.append("  end")
         lines.append("  always @* begin")
-        lines.append(f"    if ({arm}{hist_gate} && fv_trig_d1) assert({expr});")
+        lines.append(f"    if ({arm} && fv_trig_d1) assert({expr});")
         lines.append("  end")
 
     elif kind == "response":
@@ -472,7 +931,6 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
         response = map_expr(str(prop["response"]), history, "monitor", params)
         min_delay = int(prop.get("min_delay") or 1)
         max_delay = int(prop.get("max_delay") or 1)
-        hist_gate = " && fv_hist_valid" if uses_history else ""
         for d in range(1, max_delay + 1):
             lines.append(f"  logic fv_trig_d{d};")
             lines.append(f"  initial fv_trig_d{d} = 1'b0;")
@@ -490,7 +948,7 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
         lines.append("  end")
         response_or = [response] + [f"fv_resp_d{d}" for d in range(1, resp_delays + 1)]
         lines.append("  always @* begin")
-        lines.append(f"    if ({arm}{hist_gate} && fv_trig_d{max_delay})")
+        lines.append(f"    if ({arm} && fv_trig_d{max_delay})")
         lines.append("      assert(" + " || ".join(f"({x})" for x in response_or) + ");")
         lines.append("  end")
 
@@ -503,13 +961,13 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
             lines.append(f"  logic fv_trig_d{d};")
             lines.append(f"  initial fv_trig_d{d} = 1'b0;")
         lines.append(f"  always_ff @({edge} {clock}) begin")
-        lines.append(f"    fv_trig_d1 <= ({arm}) && fv_hist_valid && ({trigger});")
+        lines.append(f"    fv_trig_d1 <= ({arm}){hist_gate} && ({trigger});")
         for d in range(2, cycles + 1):
             lines.append(f"    fv_trig_d{d} <= fv_trig_d{d - 1} && ({arm});")
         lines.append("  end")
         lines.append("  always @* begin")
         for d in range(1, cycles + 1):
-            lines.append(f"    if ({arm} && fv_hist_valid && fv_trig_d{d}) "
+            lines.append(f"    if ({arm} && fv_trig_d{d}) "
                          f"assert(({signal}) == {hist});")
         lines.append("  end")
 
@@ -521,6 +979,117 @@ def _assert_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dic
     return "\n".join(lines)
 
 
+def _xresponse_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dict[str, Any],
+                       module: str) -> str:
+    """Cross-domain bounded response with a nondeterministic attempt oracle.
+
+    The free input ``fv_pick`` lets the solver choose ANY source edge whose
+    trigger holds; the monitor latches the first chosen attempt and then
+    counts destination edges strictly after it.  Because the choice is free,
+    every attempt is covered on some trace, so one outstanding obligation per
+    trace is complete (not a weakening).  A reset in either domain cancels
+    the attempt (SVA: disable iff (src || dst)).
+    """
+    pid = str(prop["id"])
+    params = design.get("parameters") or {}
+    src_clock, src_edge = _design_clock(design, prop)
+    target = response_target(design, prop)
+    assert target is not None
+    dst_clock, dst_edge = target["clock"], target["edge"]
+    disable = _disable_default(prop)
+    mn, mx = int(prop.get("min_delay") or 1), int(prop.get("max_delay") or 1)
+
+    src_hist = _collect_history([str(prop.get(k) or "") for k in ("when", "trigger")], interface)
+    dst_hist = _collect_history([str(prop.get("response") or "")], interface)
+    used = {e["name"] for e in src_hist.values()}
+    for entry in dst_hist.values():
+        entry["name"] = _unique(entry["name"].replace("fv_prev_", "fv_dprev_", 1), used)
+    act_hist = _activation_uses_history(prop)
+    resp_hist = bool(dst_hist)
+
+    lines = [
+        f"// {pid}: {prop.get('title', '')}",
+        f"// kind=response (cross-domain {src_clock} -> {dst_clock}) req={prop.get('req', '')}",
+        _monitor_header(module, interface, False, oracle=True),
+        *_model_section([prop], design, interface),
+        f"  wire fv_src_rst = ({_reset_active_expr(design, prop)});",
+        f"  wire fv_dst_rst = ({target['reset_active_expr']});",
+    ]
+    if disable:
+        lines.append("  wire fv_armed = fv_start && !fv_src_rst && !fv_dst_rst;")
+        lines.append("  wire fv_cancel_now = fv_src_rst || fv_dst_rst;")
+    else:
+        lines.append("  wire fv_armed = fv_start;")
+        lines.append("  wire fv_cancel_now = 1'b0;")
+    for entry in list(src_hist.values()) + list(dst_hist.values()):
+        lines.append(_history_decl(entry))
+    if act_hist:
+        lines.append(_history_valid_lines("fv_armed", src_clock, src_edge))
+    hb = _history_block(src_hist, src_clock, src_edge, "fv_armed")
+    if hb:
+        lines.append(hb)
+    if resp_hist:
+        lines.append("  logic fv_dhv;")
+        lines.append("  initial fv_dhv = 1'b0;")
+        dst_arm = "fv_start && !fv_dst_rst" if disable else "fv_start"
+        lines.append(f"  always_ff @({dst_edge} {dst_clock}) fv_dhv <= {dst_arm};")
+        hb = _history_block(dst_hist, dst_clock, dst_edge, dst_arm)
+        if hb:
+            lines.append(hb)
+    trigger = map_expr(str(prop.get("trigger") or ""), src_hist, "monitor", params)
+    when = str(prop.get("when") or "").strip()
+    act = f"({trigger})"
+    if when:
+        act = f"({map_expr(when, src_hist, 'monitor', params)}) && {act}"
+    if act_hist:
+        act = f"fv_hist_valid && {act}"
+    response = map_expr(str(prop.get("response") or ""), dst_hist, "monitor", params)
+    if resp_hist:
+        # Conservative: without a valid previous destination sample the
+        # response does not count as seen (may report a spurious FAIL, never
+        # a spurious pass).
+        response = f"fv_dhv && ({response})"
+    lines += [
+        "  // source domain: latch the oracle-chosen attempt",
+        "  logic fv_x_lat;",
+        "  initial fv_x_lat = 1'b0;",
+        "  logic fv_x_scancel;",
+        "  initial fv_x_scancel = 1'b0;",
+        f"  always_ff @({src_edge} {src_clock}) begin",
+        f"    if (!fv_x_lat && fv_pick && fv_armed && {act}) fv_x_lat <= 1'b1;",
+        "    if (fv_x_lat && fv_cancel_now) fv_x_scancel <= 1'b1;",
+        "  end",
+        "  // destination domain: count edges strictly after the attempt",
+        "  logic [7:0] fv_x_n;",
+        "  initial fv_x_n = 8'd0;",
+        "  logic fv_x_done;",
+        "  initial fv_x_done = 1'b0;",
+        "  logic fv_x_fail;",
+        "  initial fv_x_fail = 1'b0;",
+        f"  always_ff @({dst_edge} {dst_clock}) begin",
+        "    if (fv_x_lat && !fv_x_done) begin",
+        "      if (fv_cancel_now || fv_x_scancel) begin",
+        "        fv_x_done <= 1'b1;",
+        "      end else begin",
+        "        fv_x_n <= fv_x_n + 8'd1;",
+        f"        if ((fv_x_n + 8'd1) >= 8'd{mn} && ({response})) begin",
+        "          fv_x_done <= 1'b1;",
+        f"        end else if ((fv_x_n + 8'd1) >= 8'd{mx}) begin",
+        "          fv_x_fail <= 1'b1;",
+        "          fv_x_done <= 1'b1;",
+        "        end",
+        "      end",
+        "    end",
+        "  end",
+        "  always @* begin",
+        "    if (fv_start) assert(!fv_x_fail);",
+        "  end",
+        "endmodule",
+        "",
+    ]
+    return "\n".join(lines)
+
+
 def _cover_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dict[str, Any],
                    module: str, mode: str) -> str:
     """A cover or assumption-satisfiability monitor with an ``fv_cover`` output."""
@@ -528,7 +1097,7 @@ def _cover_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dict
     clock, edge = _design_clock(design, prop)
     params = design.get("parameters") or {}
     history = _collect_history([str(prop.get(k) or "") for k in ("when", "expr")], interface)
-    uses_history = _uses_history(prop)
+    uses_history = _activation_uses_history(prop)
     if mode == "assume":
         arm = "fv_start" + (f" && !({_reset_active_expr(design, prop)})" if _disable_default(prop) else "")
     else:
@@ -537,6 +1106,7 @@ def _cover_monitor(prop: dict[str, Any], design: dict[str, Any], interface: dict
         f"// {pid}: {prop.get('title', '')}",
         f"// role={prop.get('role', '')} kind={prop.get('kind', '')} req={prop.get('req', '')}",
         _monitor_header(module, interface, True),
+        *_model_section([prop], design, interface),
         _common_arm_lines(design, prop),
     ]
     for entry in history.values():
@@ -574,6 +1144,7 @@ def _assumption_monitor(assumptions: list[dict[str, Any]], design: dict[str, Any
     lines = [
         "// Environment assumptions of the formal contract.",
         _monitor_header("fv_assume_all", interface, False),
+        *_model_section(assumptions, design, interface),
         _common_arm_lines(design, None),
     ]
     # per-group history
@@ -583,30 +1154,19 @@ def _assumption_monitor(assumptions: list[dict[str, Any]], design: dict[str, Any
         group_hist[key] = hist
         for entry in hist.values():
             lines.append(_history_decl(entry))
-    # per-group history valid and history blocks
-    for gi, (key, g) in enumerate(groups.items()):
-        hist = group_hist[key]
-        uses_history = any(_uses_history(p) for p in g["props"])
-        hv = f"fv_hist_valid_g{gi}"
-        if uses_history:
-            lines.append(f"  logic {hv};")
-            lines.append(f"  initial {hv} = 1'b0;")
-            lines.append(f"  always_ff @({g['edge']} {g['clock']}) {hv} <= fv_start;")
-            hb = _history_block(hist, g["clock"], g["edge"], "fv_start")
-            if hb:
-                lines.append(hb)
-        else:
-            # still emit history block if any history exists (harmless)
-            hb = _history_block(hist, g["clock"], g["edge"], "fv_start")
-            if hb:
-                lines.append(hb)
-        g["hist_valid"] = hv if uses_history else "1'b1"
-        g["hist"] = hist
-
-    lines.append("  always @* begin")
+    # History registers sample every edge; a reference is only *used* when the
+    # previous sample is valid.  The validity gate is per assumption and uses
+    # the same reset-release rule as the native SVA guard: the previous cycle
+    # must have been armed (fv_start, and outside reset when reset disables).
+    for key, g in groups.items():
+        hb = _history_block(group_hist[key], g["clock"], g["edge"], "fv_start")
+        if hb:
+            lines.append(hb)
+        g["hist"] = group_hist[key]
+    gate_lines: list[str] = []
+    check_lines: list[str] = []
     for key, g in groups.items():
         hist = g["hist"]
-        hv = g["hist_valid"]
         for p in g["props"]:
             pid = str(p["id"])
             arm = "fv_start"
@@ -614,13 +1174,20 @@ def _assumption_monitor(assumptions: list[dict[str, Any]], design: dict[str, Any
                 arm += f" && !({_reset_active_expr(design, p)})"
             when = str(p.get("when") or "").strip()
             cond = f"({arm})"
-            if _uses_history(p):
+            if _activation_uses_history(p):
+                hv = "fv_hv_" + _sanitize_ident(pid)
+                gate_lines.append(f"  logic {hv};")
+                gate_lines.append(f"  initial {hv} = 1'b0;")
+                gate_lines.append(f"  always_ff @({g['edge']} {g['clock']}) {hv} <= {arm};")
                 cond += f" && {hv}"
             if when:
                 cond += f" && ({map_expr(when, hist, 'monitor', params)})"
             expr = map_expr(str(p["expr"]), hist, "monitor", params)
-            lines.append(f"    // {pid}")
-            lines.append(f"    if ({cond}) assume({expr});")
+            check_lines.append(f"    // {pid}")
+            check_lines.append(f"    if ({cond}) assume({expr});")
+    lines.extend(gate_lines)
+    lines.append("  always @* begin")
+    lines.extend(check_lines)
     lines.append("  end")
     lines.append("endmodule")
     lines.append("")
@@ -649,6 +1216,9 @@ def _wrapper(prop: dict[str, Any], design: dict[str, Any], interface: dict[str, 
         if p.get("direction") == "input":
             ports.append("  " + _port_decl(p, "input"))
     ports.append("  input logic fv_start")
+    oracle = is_cross_domain(prop)
+    if oracle:
+        ports.append("  input logic fv_pick")
     if cover:
         ports.append("  output logic fv_cover")
     lines.append(",\n".join(ports))
@@ -667,6 +1237,7 @@ def _wrapper(prop: dict[str, Any], design: dict[str, Any], interface: dict[str, 
     mconns = ", ".join(
         [f".{p['name']}({p['name']})" for p in interface.get("ports") or []]
         + [".fv_start(fv_start)"]
+        + ([".fv_pick(fv_pick)"] if oracle else [])
         + ([".fv_cover(fv_cover)"] if cover else [])
     )
     lines.append(f"  (* keep *) {monitor_module} u_mon ({mconns});")
@@ -687,7 +1258,12 @@ def _sva_body(prop: dict[str, Any], design: dict[str, Any]) -> list[str]:
     if history:
         guards.append(history)
     if kind == "reset_value":
-        guards.append(_reset_active_expr(design, prop))
+        if _sync_reset_value(prop, design):
+            clock, edge = _design_clock(design, prop)
+            guards.append(_past_valid_name(clock, edge))
+            guards.append(f"$past({_reset_active_expr(design, prop)})")
+        else:
+            guards.append(_reset_active_expr(design, prop))
     if str(prop.get("when") or "").strip():
         guards.append(_expr("when"))
     if kind in ("next", "response", "stability"):
@@ -701,6 +1277,17 @@ def _sva_body(prop: dict[str, Any], design: dict[str, Any]) -> list[str]:
 
     if kind in ("always", "reset_value", "next"):
         consequent = f"({_expr('expr')})"
+    elif kind == "response" and is_cross_domain(prop):
+        # Destination edges are counted strictly after the source trigger
+        # edge: |=> moves to the first destination tick after it (n = 1).
+        target = response_target(design, prop)
+        start, end = int(prop["min_delay"]) - 1, int(prop["max_delay"]) - 1
+        delay = f"##{start}" if start == end else f"##[{start}:{end}]"
+        consequent = (f"@({target['edge']} {target['clock']}) {delay} "
+                      f"({_expr('response')})")
+        if not antecedent:
+            antecedent = "1'b1"
+        return [antecedent, f"  |=> {consequent}"]
     elif kind == "response":
         start, end = int(prop["min_delay"]), int(prop["max_delay"])
         delay = f"##{start}" if start == end else f"##[{start}:{end}]"
@@ -719,7 +1306,7 @@ def _sva_body(prop: dict[str, Any], design: dict[str, Any]) -> list[str]:
     return [antecedent, f"  {implication} {consequent}"]
 
 
-def _sva_checker(contract: dict[str, Any], design: dict[str, Any],
+def _sva_checker(props: list[dict[str, Any]], design: dict[str, Any],
                  interface: dict[str, Any]) -> str:
     lines = [
         "// Generated by formal-sva/fv_render.py -- standard SVA for commercial tools.",
@@ -729,8 +1316,24 @@ def _sva_checker(contract: dict[str, Any], design: dict[str, Any],
         ");",
         "",
     ]
+    # Explicit first-tick guards ($past(1'b1) is 1 on the first tick by the LRM).
+    past_valid: list[tuple[str, str]] = []
+    for prop in props:
+        if _needs_past_valid(prop, design):
+            key = _design_clock(design, prop)
+            if key not in past_valid:
+                past_valid.append(key)
+    for clock, edge in past_valid:
+        name = _past_valid_name(clock, edge)
+        lines.append(f"  logic {name};")
+        lines.append(f"  initial {name} = 1'b0;")
+        lines.append(f"  always @({edge} {clock}) {name} <= 1'b1;")
+        lines.append("")
+    model_names = [m["name"] for m in interface.get("model_defs") or []]
+    if model_names:
+        lines.extend(_model_lines(model_names, design, interface))
+        lines.append("")
     used: set[str] = set()
-    props = contract.get("properties") or []
     # Assumptions first so a reader sees the environment rules before the checks.
     for prop in sorted(props, key=lambda p: p.get("role") != "assume"):
         pid = str(prop["id"])
@@ -739,7 +1342,14 @@ def _sva_checker(contract: dict[str, Any], design: dict[str, Any],
         clock, edge = _design_clock(design, prop)
         sampling = f"@({edge} {clock})"
         if _disable_default(prop):
-            sampling += f" disable iff ({_reset_active_expr(design, prop)})"
+            target = response_target(design, prop)
+            if target:
+                sampling += (f" disable iff (({_reset_active_expr(design, prop)}) || "
+                             f"({target['reset_active_expr']}))")
+            else:
+                sampling += f" disable iff ({_reset_active_expr(design, prop)})"
+        if prop.get("auto") and prop.get("activates"):
+            lines.append(f"  // auto activation witness for {prop['activates']}")
         comment = f"{pid} [{prop.get('req', '')}] {prop.get('title', '')}".strip()
         lines.append("  // " + " ".join(comment.split()))
         lines.append(f"  {label}: {role} property (")
@@ -789,6 +1399,114 @@ def _cleanup_paths(paths: list[Path], keep: set[Path]) -> list[str]:
     return removed
 
 
+def _norm_cond(text: Any) -> str:
+    return re.sub(r"\s+", "", str(text or "")).lower()
+
+
+def _strip_parens(text: str) -> str:
+    t = text
+    while t.startswith("(") and t.endswith(")"):
+        depth = 0
+        ok = True
+        for i, ch in enumerate(t):
+            depth += ch == "("
+            depth -= ch == ")"
+            if depth == 0 and i != len(t) - 1:
+                ok = False
+                break
+        if not ok:
+            break
+        t = t[1:-1]
+    return t
+
+
+def _condition_keys(parts: list[str]) -> set[str]:
+    parts = [p for p in (str(x or "").strip() for x in parts) if p]
+    if not parts:
+        return set()
+    joined = " && ".join(f"({p})" for p in parts)
+    keys = {_norm_cond(joined), _strip_parens(_norm_cond(joined))}
+    if len(parts) == 1:
+        keys.add(_strip_parens(_norm_cond(parts[0])))
+    return keys
+
+
+def activation_parts(prop: dict[str, Any], design: dict[str, Any]) -> tuple[str, str] | None:
+    """(when, expr) of the activation cover for an assertion, or None.
+
+    ``next``/``response``/``stability``: trigger qualified by ``when``;
+    ``always``: ``when``; ``reset_value``: ``when`` while reset is active.
+    """
+    if str(prop.get("role") or "") != "assert":
+        return None
+    kind = str(prop.get("kind") or "")
+    when = str(prop.get("when") or "").strip()
+    trigger = str(prop.get("trigger") or "").strip()
+    if kind in ("next", "response", "stability"):
+        if not trigger:
+            return None
+        return when, trigger
+    if kind == "always":
+        return ("", when) if when else None
+    if kind == "reset_value":
+        return (_reset_active_expr(design, prop), when) if when else None
+    return None
+
+
+def activation_covers(props: list[dict[str, Any]], design: dict[str, Any]
+                      ) -> tuple[list[dict[str, Any]], dict[str, str]]:
+    """Auxiliary non-vacuity covers, and assert-id -> explicit cover id matches."""
+    explicit: dict[str, str] = {}
+    for p in props:
+        if p.get("role") == "cover":
+            for key in _condition_keys([p.get("when"), p.get("expr")]):
+                explicit.setdefault(key, str(p.get("id")))
+    used_ids = {str(p.get("id")) for p in props}
+    aux: list[dict[str, Any]] = []
+    matched: dict[str, str] = {}
+    for p in props:
+        parts = activation_parts(p, design)
+        if parts is None:
+            continue
+        when, expr = parts
+        pid = str(p.get("id"))
+        keys = _condition_keys([when, expr])
+        hit = next((explicit[k] for k in sorted(keys) if k in explicit), None)
+        if hit:
+            matched[pid] = hit
+            continue
+        base = pid[4:] if pid.upper().startswith("PRP-") else pid
+        cid = "ACT-" + base
+        i = 2
+        while cid in used_ids:
+            cid = f"ACT-{base}-{i}"
+            i += 1
+        used_ids.add(cid)
+        cover: dict[str, Any] = {
+            "id": cid,
+            "req": p.get("req"),
+            "feature": p.get("feature"),
+            "title": f"auto activation witness for {pid}",
+            "kind": "cover",
+            "role": "cover",
+            "expr": expr,
+            "severity": "error",
+            "auto": True,
+            "activates": pid,
+            "evidence": p.get("evidence"),
+            "tags": ["auto_activation"],
+        }
+        if when:
+            cover["when"] = when
+        for key in ("clock", "reset", "domain", "depth"):
+            if p.get(key) is not None:
+                cover[key] = p.get(key)
+        # Same reset handling as the assertion (reset_value never disables).
+        cover["disable_reset"] = _disable_default(p)
+        aux.append(cover)
+    return aux, matched
+
+
 def render(manifest: dict[str, Any], contract_path: Path | None = None,
            depth_override: int | None = None, quiet: bool = False) -> dict[str, Any]:
     validation, contract, bundle, interface = validate_design(manifest, contract_path)
@@ -825,7 +1543,14 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
 
     formal = manifest.get("_formal") or {}
     default_depth = int(depth_override or formal.get("depth") or 12)
-    props = list(contract.get("properties") or [])
+    reset_plan = reset_plan_mode(contract.get("scope") or {})
+    model_defs = resolve_models(contract, design, interface)
+    if model_defs:
+        interface = {**interface, "models": _model_pseudo_ports(model_defs),
+                     "model_defs": model_defs}
+    contract_props = list(contract.get("properties") or [])
+    aux_covers, activated_by = activation_covers(contract_props, design)
+    props = contract_props + aux_covers
     assumptions = [p for p in props if p.get("role") == "assume"]
     has_assumptions = bool(assumptions)
 
@@ -841,7 +1566,7 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
 
     # The standard SVA file is independent of the Yosys harness.
     sva_file = gen_dir / "fv_sva_checker.sv"
-    write_text(sva_file, _sva_checker(contract, design, interface))
+    write_text(sva_file, _sva_checker(props, design, interface))
     generated.append(sva_file)
 
     src = source_files(manifest)
@@ -864,6 +1589,8 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
         elif role == "cover":
             monitor_module = f"fv_cov_{file_san}"
             monitor_code = _cover_monitor(prop, design, interface, monitor_module, "cover")
+        elif is_cross_domain(prop):
+            monitor_code = _xresponse_monitor(prop, design, interface, monitor_module)
         else:
             monitor_code = _assert_monitor(prop, design, interface, monitor_module)
 
@@ -876,26 +1603,9 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
 
         depth = int(prop.get("depth") or default_depth)
         prop_reset_cycles = _reset_cycles(design, prop)
-        if depth <= prop_reset_cycles:
-            raise FvError(
-                f"property {pid}: depth {depth} must be greater than reset_cycles "
-                f"({prop_reset_cycles}) for its reset domain; use --depth or set formal.depth"
-            )
-        if kind == "next" and depth < prop_reset_cycles + 2:
-            raise FvError(
-                f"property {pid}: kind next needs depth >= reset_cycles + 2 "
-                f"({prop_reset_cycles + 2})"
-            )
-        if kind == "stability" and depth < prop_reset_cycles + int(prop.get("cycles") or 1):
-            raise FvError(
-                f"property {pid}: kind stability needs depth >= reset_cycles + cycles "
-                f"({prop_reset_cycles + int(prop.get('cycles') or 1)})"
-            )
-        if kind == "response" and depth < prop_reset_cycles + int(prop.get("max_delay") or 1):
-            raise FvError(
-                f"property {pid}: kind response needs depth >= reset_cycles + max_delay "
-                f"({prop_reset_cycles + int(prop.get('max_delay') or 1)})"
-            )
+        problem = depth_error(prop, depth, prop_reset_cycles)
+        if problem:
+            raise FvError(problem + "; use --depth or set formal.depth")
 
         if role in ("cover", "assume"):
             mode = "cover" if role == "cover" else "assume"
@@ -942,7 +1652,28 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
             "cover_signal": "fv_cover" if cover else None,
             "tags": list(prop.get("tags") or []),
             "evidence": prop.get("evidence"),
+            "min_depth": min_depth(prop, prop_reset_cycles),
+            "disable_reset": _disable_default(prop),
+            "models_used": models_used(_prop_texts(prop), model_defs),
         })
+        target = response_target(design, prop)
+        if target:
+            prop_entries[-1].update({
+                "response_domain": prop.get("response_domain"),
+                "response_clock": prop.get("response_clock"),
+                "response_reset": prop.get("response_reset"),
+                "response_target": {k: target[k] for k in
+                                    ("domain", "clock", "edge", "reset", "reset_active")},
+                "oracle_inputs": ["fv_pick"],
+            })
+        if prop.get("auto"):
+            prop_entries[-1]["auto"] = True
+            prop_entries[-1]["activates"] = prop.get("activates")
+        if pid in activated_by:
+            prop_entries[-1]["activated_by"] = activated_by[pid]
+        elif role == "assert" and any(c.get("activates") == pid for c in aux_covers):
+            prop_entries[-1]["activated_by"] = next(
+                c["id"] for c in aux_covers if c.get("activates") == pid)
 
     # Standard SVA path and bind command.
     contract_used = Path(contract_path) if contract_path else paths["contract"]
@@ -958,6 +1689,10 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
                       "cycles": reset_cycles},
             "clocks": design.get("clocks") or [],
             "resets": design.get("resets") or [],
+            "clock_entries": clock_entries(design),
+            "reset_entries": reset_entries(design),
+            "models": model_defs,
+            "derived_clocks": derived_clocks(design),
             "domains": design.get("domains") or [],
             "parameters": design.get("parameters") or {},
             "reset_cycles": reset_cycles,
@@ -979,6 +1714,8 @@ def render(manifest: dict[str, Any], contract_path: Path | None = None,
             "induction": bool(formal.get("induction", True)),
             "reset_cycles": reset_cycles,
             "memory_map": bool(formal.get("memory_map", True)),
+            "reset_plan": reset_plan,
+            "multiclock": is_multiclock(design),
         },
         "start_signal": "fv_start",
         "files": {

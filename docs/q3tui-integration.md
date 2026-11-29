@@ -349,16 +349,18 @@ The exact fields and Markdown sections are in `docs/reports.md`.
 
 ## Backends
 
-`formal/tools.json` defaults to SymbiYosys. The `yosys` backend is a
-dependency-free fallback. A commercial tool such as VC Formal is a generic
+`formal/tools.json` defaults to Q3AFORMAL. SymbiYosys and Yosys are used only
+when selected explicitly. If the selected backend is unavailable, the CLI exits
+with code 3 and the agent asks the user what to do. A commercial tool such as VC Formal is a generic
 `kind: "command"` backend: fill `command`, `script_template`,
 `script_extension`, `result_pattern` and `status_map`. A log line that does not
 match the pattern is `ERROR`, never a pass. Record the PASS/FAIL logs used to
 validate the pattern in the project's validation notes.
 
 Selection order: `--backend`, then `formal/design.json` `formal.backend`, then
-`formal/tools.json` `default`. The checked-in counter fixture pins `yosys`
-because the test machine has no `sby`; new projects get `symbiyosys`.
+`formal/tools.json` `default`. New projects and the checked-in fixtures use
+`auto`, which resolves to `q3aformal`. The tests pass `--backend yosys` or
+`--backend symbiyosys` explicitly.
 
 ## Vendoring and staleness
 

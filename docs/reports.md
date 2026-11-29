@@ -89,8 +89,30 @@ Markdown sections, in order:
 7. `## How to answer` with the fixed `answers.json` example
 
 A blocking question fails `fv.py extract` and stops `fv.py all` before a
-contract is used. Answer it in `formal/spec/answers.json`, or change the
-extraction to mark it advisory with a reason.
+contract is used. formal-sva does not answer it. The question goes to its owner
+through `formal/reports/handoff.{json,md}`, and the owner (a human engineer or
+the spec/RTL-generation skill) fixes the spec or records an answer in
+`formal/spec/answers.json` with `answered_by` and `question_sha256`.
+
+## Handoff — `formal/reports/handoff.json`
+
+`schema_version`, `status` (`CLEAR` | `OPEN` | `BLOCKED`), `rule`, `summary`
+(`items`, `blocking`, `by_group`), and `items[]` with `id`, `kind`
+(`clarification`, `counterexample`, `vacuous_pass`, `unsatisfiable_assumption`,
+`scenario_not_reached`, `tool_error`, `tool_timeout`, `bounded_only`,
+`activation_unchecked`, `feature_*`, `feature_not_checked`, ...), `group`
+(`spec` | `rtl` | `verification`), `recipient`, `owner`, `blocking`,
+`requirement`, `feature`, `property`, `summary`, `detail`, `evidence`,
+`reference` and `resolution`.
+
+## Feature correctness — `formal/reports/feature_correctness.json`
+
+`features[]` with `id`, `class`, `mandatory`, `verdict` (see
+`docs/reference.md`), `blocking`, `assertions`, `covers`, `exercised_by`,
+`failing`, `unclear`, `unformalized`, `activation_unchecked`, `bounded_only`
+and `reasons`. Each property in `formal_results.json` also carries
+`activation` (`status`, `condition`, `witness`) and, when downgraded,
+`pre_vacuity_status`.
 
 ## Verification results — `formal/results/formal_results.json`
 

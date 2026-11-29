@@ -1,30 +1,24 @@
-# Extraction rules
+# Spec-analysis rules
 
-Inputs: `{{SPEC}}` and, when present, `schemas/structured_spec.json`.
+Inputs: `{{SPEC}}` and the RTL. Output: `formal/spec/spec_analysis.json`, the
+only LLM-authored file.
 
-1. A feature is a named capability from the specification. Keep its class
-   (`Mandatory`, `Optional`, ...) exactly as written.
-2. A requirement is the smallest statement that can be checked independently.
-   Do not split one sentence into several requirements just to increase the
-   count, and do not merge independent clauses.
-3. `Statement` must be a paraphrase that keeps the normative words (`shall`,
-   `must`) and the exact numbers, polarities and signal names.
-4. `Evidence` must be a verbatim clause from the specification. It is checked
-   after markdown and whitespace normalization.
-5. `Source` is a line or range (`L12` or `L12-L18`) in the spec Markdown.
-6. `Clarity` is one of `clear`, `ambiguous`, `incomplete`, `conflicting`,
-   `missing_info`, `untestable`.
-7. A non-clear requirement must carry `Question`, `Owner` and `Blocking`.
-   Owners are `spec_agent`, `spec_engineer`, `architecture_engineer`,
-   `rtl_agent` or `verification_engineer`.
-8. `Proposed property` is one of `always`, `next`, `response`, `stability`,
-   `reset_value`, `cover`, `assume`, `static` or `unknown`.
-9. If the specification says nothing about a behavior, do not invent it.
-   Record a question instead.
-10. A requirement about internal state that is not visible at a top-level port
-    is `static` or `not_formalizable`; it is still extracted and still visible
-    in the coverage report.
-11. `formal/spec/requirements.md` records the `spec_sha256` it was extracted
-    from. A changed spec stops extraction. Review and update the extraction
-    against the new text, then run `fv.py extract --update-spec-hash`; do not
-    use `--force`, which discards the reviewed extraction.
+1. Every ID-defined spec point (REQ-*, FEAT-*, SVA-*, COV-*, ...) appears in the
+   `spec_ids` of at least one item; `fv.py analyze` fails otherwise. Normative
+   sentences with no ID that no item cites are listed in the formalizability
+   report.
+2. Each item has a verdict (`formalizable`, `partially_formalizable`,
+   `not_formalizable`), a `reason_class` and a reason. Partial and
+   not-formalizable items list the `missing` information, who must supply it
+   (`spec`, `rtl` or `engineer`) and a recommendation.
+3. Never guess. A behaviour the spec does not settle is a missing-information or
+   ambiguity item for its owner. formal-sva does not answer it.
+4. `quote` is verbatim inside the cited `source` lines.
+5. Formalize the main functions (counters, FIFOs, FSMs, handshakes, datapaths).
+   "Internal" is not a reason to give up: use a sub-module target whose ports
+   expose the behaviour, or a spec model.
+6. Spec models encode the spec's rules, never a copy of the RTL logic.
+7. A target that instantiates modules with no RTL (black boxes) is refused. Add
+   the models to `rtl.sources`.
+8. A failing property is kept and explained (`findings`, with an owner) unless it
+   misstates the spec. Never weaken it to make it pass.

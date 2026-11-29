@@ -1,10 +1,10 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-11-24T17:15:00+00:00",
+  "updated_at": "2026-11-29T07:33:13+00:00",
   "steps": {
     "extract": {
       "status": "ok",
-      "timestamp": "2026-11-24T17:15:00+00:00",
+      "timestamp": "2026-11-29T07:33:13+00:00",
       "inputs": {
         "spec_markdown": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/spec/spec.md",
@@ -20,7 +20,7 @@
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "8f7d840c83b0ddfb14d1c9320d8f4cd8c71aba7e31c9ec5a86796e1db8dfe401"
+          "sha256": "ddfa048f640b2355116b8db0a5a23baf1a2995a3b1792df0256785b5121ab05a"
         }
       },
       "outputs": {
@@ -32,31 +32,19 @@
         "extraction": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/spec/requirements.json",
           "exists": true,
-          "sha256": "03da6fbc0cf8ac0cceccc877605f15b3f9182d75f114ddaab66e413d794f273e"
+          "sha256": "8a28deb446cff7c624384bb36449b3c678735bde9409e6ec17742aaf366778d7"
         },
         "questions": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/reports/questions.json",
           "exists": true,
-          "sha256": "9f1aca8bc1164bbde73a5927500096e242205340d93dccd7708132b6ef0461d0"
+          "sha256": "eb772ccbefe1fe81cfec69960c297ec5e54b42af8ccc446d9ed8142470911524"
         }
       },
-      "extra": {
-        "stats": {
-          "features": 2,
-          "requirements": 7,
-          "clear": 7,
-          "unclear": 0,
-          "blocking": 0,
-          "errors": 0,
-          "warnings": 0,
-          "ready": true
-        },
-        "blocking_questions": 0
-      }
+      "extra": {}
     },
     "contract": {
       "status": "ok",
-      "timestamp": "2026-11-24T10:19:51+00:00",
+      "timestamp": "2026-11-29T06:10:29+00:00",
       "inputs": {
         "requirements": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/spec/requirements.md",
@@ -66,12 +54,12 @@
         "extraction": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/spec/requirements.json",
           "exists": true,
-          "sha256": "ef80850c0c8aa791f9b60127f7e3237f2dbc61bf0040f4cc28b74914af892c37"
+          "sha256": "1fc800de282e9a1d67035d9c661e3aded1349375d31c40a2a4c7c8334acb5a55"
         },
         "bundle": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/schemas/input_bundle.json",
           "exists": true,
-          "sha256": "2d84d2acb4e798c17eb28ce0476f5094a27273ea12a484fd709ad8b434ad7a6d"
+          "sha256": "e4048318cd7ee95e08ea5ed0e8e48ec0e82eecca452c4055e44b4ade12fba399"
         },
         "contract": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/schemas/formal_contract.json",
@@ -82,7 +70,7 @@
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "8f7d840c83b0ddfb14d1c9320d8f4cd8c71aba7e31c9ec5a86796e1db8dfe401"
+          "sha256": "c75b32e6e19e2d8107c6e0a9f6eaea99ac350426bf7274b5c084f980e5e54d79"
         }
       },
       "outputs": {
@@ -93,6 +81,7 @@
         }
       },
       "extra": {
+        "errors": 0,
         "warnings": 1,
         "stats": {
           "requirements": 7,
@@ -115,11 +104,11 @@
             "verification": 1
           },
           "dispositions": {
-            "partially_formalized": 0,
-            "out_of_scope": 0,
-            "formalized": 5,
             "assumption": 0,
-            "not_formalizable": 2
+            "formalized": 5,
+            "not_formalizable": 2,
+            "out_of_scope": 0,
+            "partially_formalized": 0
           },
           "clarity": {
             "clear": 7,
@@ -130,13 +119,13 @@
           },
           "configurations": 1,
           "reset_cycles": 2,
-          "depth": 8
+          "depth": 20
         }
       }
     },
     "render": {
       "status": "ok",
-      "timestamp": "2026-11-24T10:19:51+00:00",
+      "timestamp": "2026-11-29T07:33:13+00:00",
       "inputs": {
         "contract": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/schemas/formal_contract.json",
@@ -146,7 +135,7 @@
         "bundle": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/schemas/input_bundle.json",
           "exists": true,
-          "sha256": "2d84d2acb4e798c17eb28ce0476f5094a27273ea12a484fd709ad8b434ad7a6d"
+          "sha256": "822b20246c79f577e5de1befb87066d9f95510f2c644fcd7e2183fbd2e5dbe69"
         },
         "requirements": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/spec/requirements.md",
@@ -157,20 +146,20 @@
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "8f7d840c83b0ddfb14d1c9320d8f4cd8c71aba7e31c9ec5a86796e1db8dfe401"
+          "sha256": "ddfa048f640b2355116b8db0a5a23baf1a2995a3b1792df0256785b5121ab05a"
         },
         "tools": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/tools.json",
           "exists": true,
-          "sha256": "5b75cd23599a2abc4769428df996cf43d3ef9d01d0dfe1013e5697be0ce40406"
+          "sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8"
         }
       },
       "outputs": {
         "sva": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/src",
           "kind": "dir",
-          "files": 12,
-          "sha256": "815cf1b3b7d710df8126b78b95943c93a34c77b7952c6e7778aed61edfc7c27a"
+          "files": 18,
+          "sha256": "60596ca3c63311ee4d06e2e0c0f9bae84fe8d173a59935906858791c58b21b02"
         }
       },
       "extra": {}
@@ -303,7 +292,7 @@
     },
     "rules": {
       "status": "ok",
-      "timestamp": "2026-11-24T10:19:51+00:00",
+      "timestamp": "2026-11-29T07:33:12+00:00",
       "inputs": {
         "spec_markdown": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/spec/spec.md",
@@ -313,12 +302,12 @@
         "tools": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/tools.json",
           "exists": true,
-          "sha256": "5b75cd23599a2abc4769428df996cf43d3ef9d01d0dfe1013e5697be0ce40406"
+          "sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8"
         },
         "design": {
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/design.json",
           "exists": true,
-          "sha256": "d629dcf1191158bf9b7043838f3325f9e37cef236fc33e7f46a9c4fee155e64b"
+          "sha256": "994225f0b39642684be70781b1691898f95c6159e701bf5846f06155e396b4bf"
         }
       },
       "outputs": {
@@ -326,11 +315,11 @@
           "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/counter/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "8f7d840c83b0ddfb14d1c9320d8f4cd8c71aba7e31c9ec5a86796e1db8dfe401"
+          "sha256": "ddfa048f640b2355116b8db0a5a23baf1a2995a3b1792df0256785b5121ab05a"
         }
       },
       "extra": {
-        "rules_sha256": "fdaf3dc78ee66abd65ab28ec92ddf779c60fc04ac2788047595a801b1dce32c9",
+        "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f",
         "files": 8
       }
     }

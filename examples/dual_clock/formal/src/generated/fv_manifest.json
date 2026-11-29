@@ -48,6 +48,49 @@
         "clock": "clk_b"
       }
     ],
+    "clock_entries": [
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "domain": "a",
+        "source": null,
+        "divide_by": null
+      },
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "domain": "b",
+        "source": null,
+        "divide_by": null
+      }
+    ],
+    "reset_entries": [
+      {
+        "name": "rst_a",
+        "signal": "rst_a_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2,
+        "domain": "a",
+        "clock_signal": "clk_a",
+        "clock_edge": "posedge",
+        "release_after": []
+      },
+      {
+        "name": "rst_b",
+        "signal": "rst_b_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 3,
+        "domain": "b",
+        "clock_signal": "clk_b",
+        "clock_edge": "posedge",
+        "release_after": []
+      }
+    ],
+    "derived_clocks": [],
     "domains": [],
     "parameters": {},
     "reset_cycles": 2,
@@ -159,18 +202,20 @@
     "parameters": {}
   },
   "formal": {
-    "backend": "yosys",
+    "backend": "auto",
     "depth": 12,
     "timeout_s": 60,
     "jobs": 2,
     "induction": true,
     "reset_cycles": 2,
-    "memory_map": true
+    "memory_map": true,
+    "reset_plan": "free",
+    "multiclock": true
   },
   "start_signal": "fv_start",
   "files": {
     "dut": [
-      "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv"
+      "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv"
     ],
     "include_dirs": [],
     "defines": [],
@@ -184,7 +229,7 @@
   },
   "bundle": {
     "path": "formal/schemas/input_bundle.json",
-    "sha256": "29907095b0dc688b1167ff2c3ac812b43d212ce123bde126398fc907cd6a24ad"
+    "sha256": "4531ac2acbf1027d21ca7a09cb56c9cc4ee2f9a4cef0b6a54745ed0596f8d7fa"
   },
   "properties": [
     {
@@ -221,7 +266,9 @@
       "evidence": {
         "section": "4.1 Domain A request capture",
         "quote": "While rst_a_n is low, dbg_req_a shall be 0."
-      }
+      },
+      "min_depth": 3,
+      "disable_reset": false
     },
     {
       "id": "PRP-REQ-002-01",
@@ -257,7 +304,10 @@
       "evidence": {
         "section": "4.1 Domain A request capture",
         "quote": "When i_req is 1 and dbg_req_a is 0, dbg_req_a shall be 1 on the next rising edge of clk_a."
-      }
+      },
+      "min_depth": 4,
+      "disable_reset": true,
+      "activated_by": "ACT-REQ-002-01"
     },
     {
       "id": "PRP-REQ-003-01",
@@ -293,7 +343,9 @@
       "evidence": {
         "section": "4.2 Domain B synchronization and acknowledge",
         "quote": "While rst_b_n is low, o_ack shall be 0."
-      }
+      },
+      "min_depth": 4,
+      "disable_reset": false
     },
     {
       "id": "PRP-REQ-004-01",
@@ -329,7 +381,10 @@
       "evidence": {
         "section": "4.2 Domain B synchronization and acknowledge",
         "quote": "When the synchronized request dbg_req_b_sync is 1 and o_ack is 0, o_ack shall be 1 on the next rising edge of clk_b."
-      }
+      },
+      "min_depth": 5,
+      "disable_reset": true,
+      "activated_by": "ACT-REQ-004-01"
     },
     {
       "id": "COV-REQ-005-01",
@@ -365,7 +420,87 @@
       "evidence": {
         "section": "4.3 Verification scenarios",
         "quote": "A cycle with dbg_req_b_sync 1 and o_ack 1 shall be reachable after reset in domain B."
-      }
+      },
+      "min_depth": 4,
+      "disable_reset": true
+    },
+    {
+      "id": "ACT-REQ-002-01",
+      "file_san": "act_req_002_01",
+      "req": "REQ-002",
+      "feature": "F01",
+      "kind": "cover",
+      "role": "cover",
+      "title": "auto activation witness for PRP-REQ-002-01",
+      "severity": "error",
+      "mode": "cover",
+      "top": "fv_top_act_req_002_01",
+      "monitor": "fv_cov_act_req_002_01",
+      "monitor_file": "formal/src/generated/fv_act_req_002_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_act_req_002_01_top.sv",
+      "depth": 12,
+      "clock": "clk_a",
+      "reset": "rst_a",
+      "domain": null,
+      "clock_signal": "clk_a",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_a_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 2,
+      "skip": 0,
+      "induction": false,
+      "cover_signal": "fv_cover",
+      "tags": [
+        "auto_activation"
+      ],
+      "evidence": {
+        "section": "4.1 Domain A request capture",
+        "quote": "When i_req is 1 and dbg_req_a is 0, dbg_req_a shall be 1 on the next rising edge of clk_a."
+      },
+      "min_depth": 3,
+      "disable_reset": true,
+      "auto": true,
+      "activates": "PRP-REQ-002-01"
+    },
+    {
+      "id": "ACT-REQ-004-01",
+      "file_san": "act_req_004_01",
+      "req": "REQ-004",
+      "feature": "F02",
+      "kind": "cover",
+      "role": "cover",
+      "title": "auto activation witness for PRP-REQ-004-01",
+      "severity": "error",
+      "mode": "cover",
+      "top": "fv_top_act_req_004_01",
+      "monitor": "fv_cov_act_req_004_01",
+      "monitor_file": "formal/src/generated/fv_act_req_004_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_act_req_004_01_top.sv",
+      "depth": 12,
+      "clock": "clk_b",
+      "reset": "rst_b",
+      "domain": null,
+      "clock_signal": "clk_b",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_b_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 3,
+      "skip": 0,
+      "induction": false,
+      "cover_signal": "fv_cover",
+      "tags": [
+        "auto_activation"
+      ],
+      "evidence": {
+        "section": "4.2 Domain B synchronization and acknowledge",
+        "quote": "When the synchronized request dbg_req_b_sync is 1 and o_ack is 0, o_ack shall be 1 on the next rising edge of clk_b."
+      },
+      "min_depth": 4,
+      "disable_reset": true,
+      "auto": true,
+      "activates": "PRP-REQ-004-01"
     }
   ],
   "generated_files": [
@@ -379,6 +514,10 @@
     "formal/src/generated/fv_prp_req_004_01_monitor.sv",
     "formal/src/generated/fv_prp_req_004_01_top.sv",
     "formal/src/generated/fv_cov_req_005_01_monitor.sv",
-    "formal/src/generated/fv_cov_req_005_01_top.sv"
+    "formal/src/generated/fv_cov_req_005_01_top.sv",
+    "formal/src/generated/fv_act_req_002_01_monitor.sv",
+    "formal/src/generated/fv_act_req_002_01_top.sv",
+    "formal/src/generated/fv_act_req_004_01_monitor.sv",
+    "formal/src/generated/fv_act_req_004_01_top.sv"
   ]
 }

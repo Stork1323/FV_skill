@@ -42,8 +42,8 @@ PROPERTY_OWNERS = {"dut", "environment", "verification"}
 DELAY_SOURCES = {"spec", "interface", "project", "engineering_decision"}
 
 DESIGN_KEYS = {"name", "top", "clock", "reset", "clocks", "resets", "parameters", "notes"}
-CLOCK_KEYS = {"name", "signal", "edge", "domain"}
-RESET_KEYS = {"name", "signal", "active", "kind", "cycles", "domain", "clock"}
+CLOCK_KEYS = {"name", "signal", "edge", "domain", "source", "divide_by"}
+RESET_KEYS = {"name", "signal", "active", "kind", "cycles", "domain", "clock", "release_after"}
 REQUIREMENT_KEYS = {"id", "feature", "disposition", "reason", "limitations",
                     "evidence", "properties", "owner", "obligations", "notes"}
 EVIDENCE_KEYS = {"section", "quote", "source_sha256", "source_lines"}
@@ -54,10 +54,15 @@ PROPERTY_KEYS = {
     "obligation", "owner", "intent", "proof", "configurations",
     "delay_source", "induction_helpers", "limitations",
     "clock", "reset", "domain", "spec_sva_id",
+    "response_domain", "response_clock", "response_reset",
 }
 INTENT_KEYS = {"type", "owner", "sampling", "reset_policy", "antecedent",
                "consequent", "delay", "bound_source", "bound_justification"}
 PROOF_KEYS = {"method", "helpers", "soundness", "backend", "notes"}
+MODEL_KEYS = {"name", "width", "domain", "clock", "reset", "reset_value", "next",
+              "description", "evidence", "notes"}
+MODEL_NAME_RE = re.compile(r"^m_[a-z0-9_]+$")
+MODEL_MAX_WIDTH = 1024
 SCOPE_KEYS = {"configuration", "configurations", "proven", "not_proven",
               "reset_plan", "exclusions", "notes"}
 
@@ -94,6 +99,7 @@ class Validation:
     errors: list[Issue] = field(default_factory=list)
     warnings: list[Issue] = field(default_factory=list)
     stats: dict[str, Any] = field(default_factory=dict)
+    infos: list[Issue] = field(default_factory=list)
 
     @property
     def ok(self) -> bool:
@@ -104,6 +110,10 @@ class Validation:
 
     def warn(self, code: str, where: str, message: str) -> None:
         self.warnings.append(Issue(code, where, message))
+
+    def info(self, code: str, where: str, message: str) -> None:
+        """Informational note for reports (never blocks)."""
+        self.infos.append(Issue(code, where, message))
 
 
 def tokenize(expr: str) -> list[tuple[str, str]]:
@@ -167,48 +177,101 @@ def property_owner(prop: dict[str, Any]) -> str:
         "verification" if role == "cover" else "dut")
 
 
+_LINE_RANGE_RE = re.compile(r"L?(\d+)(?:\s*[-\u2013]\s*L?(\d+))?", re.I)
+
+
+def _line_range(text: Any) -> tuple[int, int] | None:
+    """Parse ``L12``, ``L12-L18``, ``12-18``, ``12``, ``[12, 18]`` (1-based, inclusive)."""
+    if isinstance(text, bool):
+        return None
+    if isinstance(text, int):
+        return (text, text) if text > 0 else None
+    if isinstance(text, (list, tuple)) and 1 <= len(text) <= 2 and all(
+            isinstance(x, int) and not isinstance(x, bool) for x in text):
+        a, b = int(text[0]), int(text[-1])
+        if a <= 0 or b <= 0:
+            return None
+        return (min(a, b), max(a, b))
+    m = _LINE_RANGE_RE.fullmatch(str(text or "").strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2) or m.group(1))
+    if start <= 0 or end <= 0:
+        return None
+    return (min(start, end), max(start, end))
+
+
+def _heading_key(text: str) -> str:
+    """Heading text compared for exact equality.
+
+    Whitespace, case, Markdown emphasis/backticks, closing ``#`` markers and a
+    dot after a leading section number (``6. Notes`` == ``6 Notes``) are
+    ignored; nothing else is.
+    """
+    t = normalize_text(re.sub(r"\s+#+\s*$", "", str(text or "").strip()))
+    t = re.sub(r"^(\d+(?:\.\d+)*)\.(?=\s)", r"\1", t)
+    return t
+
+
+def _strip_number(key: str) -> str:
+    return re.sub(r"^\d+(?:\.\d+)*\.?\s+", "", key)
+
+
 def _section_span(spec_text: str, section: str) -> tuple[int, int, bool]:
     """Line span [start, end) for an evidence section.
 
     A section is either an explicit line range (``L12`` or ``L12-L18``) or a
-    Markdown heading.  Headings extend to the next heading of the same or a
-    higher level.  A section that cannot be located returns ``(0, 0, False)``:
-    the caller must not silently fall back to the whole document.
+    Markdown heading.  A heading matches only when its normalized text is
+    *equal* to the section (or, when the section omits the heading number,
+    equal to exactly one heading's text without its number) -- never a
+    substring, so a document title cannot widen the span to the whole spec.
+    Headings extend to the next heading of the same or a higher level.  A
+    section that cannot be located returns ``(0, 0, False)``: the caller must
+    not silently fall back to the whole document.
     """
     text = str(section or "").strip()
     lines = spec_text.splitlines()
-    m = re.fullmatch(r"L?(\d+)(?:\s*[-–]\s*L?(\d+))?", text, re.I)
-    if m:
-        start = max(1, int(m.group(1)))
-        end = int(m.group(2) or m.group(1))
-        if end < start:
-            start, end = end, start
+    rng = _line_range(text)
+    if rng:
+        start, end = rng
         if start > len(lines):
             return 0, 0, False
         return start - 1, min(end, len(lines)), True
     if not text:
         return 0, 0, False
-    needle = re.sub(r"\s+", " ", text).strip().lower()
-    needle_key = re.sub(r"[^a-z0-9]+", " ", needle).strip()
+    needle = _heading_key(text)
+    if not needle:
+        return 0, 0, False
     heading_re = re.compile(r"^(#{1,6})\s+(.*)$")
+    headings: list[tuple[int, int, str]] = []
     for i, line in enumerate(lines):
         hm = heading_re.match(line.strip())
-        if not hm:
-            continue
-        title = re.sub(r"\s+", " ", hm.group(2)).strip().lower()
-        title_key = re.sub(r"[^a-z0-9]+", " ", title).strip()
-        if (needle == title or needle in title or title in needle
-                or needle_key == title_key or needle_key in title_key
-                or title_key in needle_key):
-            level = len(hm.group(1))
-            end = len(lines)
-            for j in range(i + 1, len(lines)):
-                nxt = heading_re.match(lines[j].strip())
-                if nxt and len(nxt.group(1)) <= level:
-                    end = j
-                    break
-            return i, end, True
-    return 0, 0, False
+        if hm:
+            headings.append((i, len(hm.group(1)), _heading_key(hm.group(2))))
+    hits = [h for h in headings if h[2] == needle]
+    number = re.fullmatch(r"(?:§\s*)?(\d+(?:\.\d+)+|\d+\.)", needle)
+    if not hits and number:
+        # A bare section number ("5.1", "6."): exact number match only.
+        want = number.group(1).rstrip(".")
+        hits = [h for h in headings
+                if re.match(r"^(\d+(?:\.\d+)*)(?=\s|$)", h[2])
+                and re.match(r"^(\d+(?:\.\d+)*)", h[2]).group(1) == want]
+        if len(hits) != 1:
+            return 0, 0, False
+    if not hits and needle == _strip_number(needle):
+        hits = [h for h in headings if _strip_number(h[2]) == needle]
+        if len(hits) != 1:
+            return 0, 0, False
+    if not hits:
+        return 0, 0, False
+    i, level, _key = hits[0]
+    end = len(lines)
+    for j, lvl, _k in headings:
+        if j > i and lvl <= level:
+            end = j
+            break
+    return i, end, True
 
 
 def _balance(expr: str, result: Validation, where: str) -> None:
@@ -511,8 +574,21 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
         return r
 
     _check_keys(contract, {"schema_version", "design", "requirements", "properties",
-                           "scope", "metadata", "provenance", "auxiliary"},
+                           "scope", "metadata", "provenance", "auxiliary", "models"},
                 "contract", r, "contract")
+
+    # Spec models become visible to every expression check as signals of
+    # their width (pseudo-ports with direction "model").
+    model_ports = _validate_models(contract, interface, r)
+    if model_ports:
+        interface = {**interface,
+                     "ports": list(interface.get("ports") or []) + model_ports}
+        env_pure = model_env_pure(contract.get("models") or [], interface)
+    else:
+        env_pure = set()
+    for m in contract.get("models") or []:
+        if isinstance(m, dict) and isinstance(m.get("evidence"), dict):
+            _check_evidence(m["evidence"], f"model {m.get('name')}", root, bundle, r)
 
     design = contract.get("design") or {}
     for key in ("name", "top", "clock", "reset", "parameters"):
@@ -634,6 +710,25 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                     f"parameter {name} is not a top-level RTL parameter")
     scope = contract.get("scope") or {}
     _check_keys(scope, SCOPE_KEYS, "scope", r, "scope")
+    plan = scope.get("reset_plan")
+    plan_modes: list[Any] = []
+    if isinstance(plan, str):
+        plan_modes = [plan]
+    elif isinstance(plan, dict):
+        plan_modes = [plan.get("mode")] if plan.get("mode") is not None else []
+    elif isinstance(plan, list):
+        plan_modes = [x.get("mode") for x in plan if isinstance(x, dict) and x.get("mode") is not None]
+        plan_modes += [x for x in plan if isinstance(x, str)]
+    elif plan is not None:
+        r.error("SCOPE_RESET_PLAN", "scope.reset_plan",
+                "reset_plan must be 'free', 'initial_only', {'mode': ...} or a list of plan items")
+    for mode in plan_modes:
+        if str(mode).strip().lower() not in ("free", "initial_only"):
+            r.error("SCOPE_RESET_PLAN", "scope.reset_plan",
+                    f"reset_plan mode {mode!r} must be 'free' (default: reset is an unconstrained "
+                    "input after the initial reset) or 'initial_only' (reset applied once)")
+    if len({str(m).strip().lower() for m in plan_modes}) > 1:
+        r.error("SCOPE_RESET_PLAN", "scope.reset_plan", "conflicting reset_plan modes")
     conf = scope.get("configuration") or {}
     for name, value in expected_params.items():
         if name not in conf:
@@ -756,7 +851,7 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
         if disp == "formalized" and clarity != "clear":
             r.error("REQ_UNCLEAR_FORMALIZED", where,
                     f"requirement clarity is {clarity!r}; a non-clear requirement cannot be "
-                    "formalized. Answer its clarification question first, or use "
+                    "formalized. Its clarification question must be resolved by the spec/RTL owner first (formal-sva does not answer it), or use "
                     "partially_formalized / assumption / not_formalizable / out_of_scope.")
         if clarity != "clear" and not str(req.get("reason") or "").strip():
             r.error("REQ_UNCLEAR_REASON", where,
@@ -944,9 +1039,23 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                           allow_history=(kind != "reset_value"))
         if prop.get("severity") not in (None, "error", "warning", "info"):
             r.error("PROP_SEVERITY", where, "severity must be error, warning or info")
+        used_models = sorted({i for k in ("when", "trigger", "expr", "response", "signal")
+                              for i in expr_identifiers(str(prop.get(k) or ""))
+                              if (ports.get(i) or {}).get("direction") == "model"})
+        if used_models:
+            r.info("EXPR_MODEL", where,
+                   "relies on spec model(s) " + ", ".join(used_models)
+                   + "; the result is only as good as the model's next-state definition")
         if role == "assume":
             for ident in expr_identifiers(str(prop.get("expr") or "")):
                 port = ports.get(ident)
+                if port and port.get("direction") == "model":
+                    if ident not in env_pure:
+                        r.error("ASSUME_OUTPUT", where,
+                                f"assumption expression references spec model {ident!r}, "
+                                "which depends on DUT outputs; an environment assumption "
+                                "may only use models built from inputs and parameters")
+                    continue
                 if port and port.get("direction") != "input":
                     r.error("ASSUME_OUTPUT", where,
                             f"assumption expression references DUT {port.get('direction')} "
@@ -1294,7 +1403,9 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
         "configurations": len(config_ids) or 1,
         "reset_cycles": reset_cycles,
         "depth": default_depth,
+        "models": len(model_ports),
     }
+    validate_domains(contract, bundle, interface, r)
     if strict:
         # In strict mode warnings about a missing formalization decision become errors.
         for w in list(r.warnings):
@@ -1303,6 +1414,406 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                 r.errors.append(w)
                 r.warnings.remove(w)
     return r
+
+
+# -- spec models --------------------------------------------------------------------------------
+
+def _param_env(interface: dict[str, Any]) -> dict[str, int]:
+    env: dict[str, int] = {}
+    for key in ("parameters", "localparams"):
+        for name, value in (interface.get(key) or {}).items():
+            if isinstance(value, int):
+                env[str(name)] = value
+    return env
+
+
+def resolve_model_width(width: Any, env: dict[str, int]) -> int | None:
+    if isinstance(width, bool):
+        return None
+    if isinstance(width, int):
+        return width
+    if isinstance(width, str) and width.strip():
+        return const_eval(width, env)
+    return None
+
+
+def model_pseudo_ports(models: list[dict[str, Any]], interface: dict[str, Any]) -> list[dict[str, Any]]:
+    """Models as signals of their width (direction ``model``) for expression checks."""
+    env = _param_env(interface)
+    out: list[dict[str, Any]] = []
+    for m in models or []:
+        if not isinstance(m, dict) or not m.get("name"):
+            continue
+        w = resolve_model_width(m.get("width"), env)
+        if not isinstance(w, int) or w < 1:
+            continue
+        out.append({"name": str(m["name"]), "direction": "model", "width": w,
+                    "dims": [f"[{w - 1}:0]"] if w > 1 else [], "signed": False})
+    return out
+
+
+def model_env_pure(models: list[dict[str, Any]], interface: dict[str, Any]) -> set[str]:
+    """Models whose next state depends (transitively) only on inputs/parameters."""
+    ports = {p["name"]: p for p in interface.get("ports") or []}
+    by_name = {str(m.get("name")): m for m in models or [] if isinstance(m, dict)}
+    pure = set(by_name)
+    changed = True
+    while changed:
+        changed = False
+        for name in sorted(pure):
+            m = by_name[name]
+            for ident in expr_identifiers(str(m.get("next") or "")):
+                port = ports.get(ident)
+                if ident in by_name:
+                    if ident not in pure:
+                        pure.discard(name)
+                        changed = True
+                        break
+                elif port is not None and port.get("direction") not in ("input",):
+                    pure.discard(name)
+                    changed = True
+                    break
+    return pure
+
+
+def _validate_models(contract: dict[str, Any], interface: dict[str, Any],
+                     r: Validation) -> list[dict[str, Any]]:
+    models = contract.get("models")
+    if models is None:
+        return []
+    if not isinstance(models, list):
+        r.error("MODEL_SCHEMA", "models", "models must be a list")
+        return []
+    ports = {p["name"] for p in interface.get("ports") or []}
+    params = set(interface.get("parameters") or {}) | set(interface.get("localparams") or {})
+    env = _param_env(interface)
+    seen: set[str] = set()
+    for i, m in enumerate(models):
+        where = f"models[{i}]"
+        if not isinstance(m, dict):
+            r.error("MODEL_SCHEMA", where, "model must be an object")
+            continue
+        _check_keys(m, MODEL_KEYS, where, r, "model")
+        name = str(m.get("name") or "")
+        where = f"model {name or i}"
+        if not MODEL_NAME_RE.match(name):
+            r.error("MODEL_NAME", where,
+                    "model name must match m_<lowercase letters, digits, underscores>")
+        if name in seen:
+            r.error("MODEL_NAME", where, f"duplicate model {name!r}")
+        if name in ports or name in params:
+            r.error("MODEL_NAME", where, f"model {name!r} clashes with a port or parameter")
+        seen.add(name)
+        w = resolve_model_width(m.get("width"), env)
+        if not isinstance(w, int) or w < 1 or w > MODEL_MAX_WIDTH:
+            r.error("MODEL_WIDTH", where,
+                    f"width {m.get('width')!r} must be an integer or parameter expression "
+                    f"resolving to 1..{MODEL_MAX_WIDTH}")
+        if not str(m.get("next") or "").strip():
+            r.error("MODEL_NEXT", where, "model needs a `next` expression")
+        rv = m.get("reset_value", 0)
+        if const_eval(str(rv), env) is None:
+            r.error("MODEL_RESET_VALUE", where,
+                    f"reset_value {rv!r} must be a constant expression over parameters")
+        if len(str(m.get("description") or "").strip()) < 8:
+            r.error("MODEL_DESCRIPTION", where, "description must say what the model tracks")
+    pseudo = model_pseudo_ports(models, interface)
+    if not pseudo:
+        return []
+    xiface = {**interface, "ports": list(interface.get("ports") or []) + pseudo}
+    for m in models:
+        if not isinstance(m, dict) or not str(m.get("next") or "").strip():
+            continue
+        where = f"model {m.get('name')}.next"
+        sub = Validation()
+        validate_expr(str(m["next"]), xiface, sub, where)
+        r.errors.extend(sub.errors)
+        for w in sub.warnings:
+            if w.code == "EXPR_INTERNAL_SIGNAL":
+                r.error("MODEL_SIGNAL", w.where,
+                        w.message.split(";")[0] + "; a model may only read ports, parameters "
+                        "and other models")
+            else:
+                r.warnings.append(w)
+    return pseudo
+
+
+# -- clock / reset domains ----------------------------------------------------------------------
+
+def _clock_list(design: dict[str, Any]) -> list[dict[str, Any]]:
+    """Declared clocks: design.clocks plus design.clock when it is not listed."""
+    out: list[dict[str, Any]] = [c for c in design.get("clocks") or [] if isinstance(c, dict)]
+    primary = design.get("clock") or {}
+    if primary.get("signal") and not any(str(c.get("signal")) == str(primary["signal"])
+                                         for c in out):
+        out.insert(0, primary)
+    return out
+
+
+def _reset_list(design: dict[str, Any]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = [r for r in design.get("resets") or [] if isinstance(r, dict)]
+    primary = design.get("reset") or {}
+    if primary.get("signal") and not any(str(r.get("signal")) == str(primary["signal"])
+                                         for r in out):
+        out.insert(0, primary)
+    return out
+
+
+def _clock_aliases(c: dict[str, Any]) -> set[str]:
+    return {str(x) for x in (c.get("name"), c.get("signal"), c.get("domain")) if x}
+
+
+def _find_clock(clocks: list[dict[str, Any]], key: Any) -> dict[str, Any] | None:
+    if not key:
+        return None
+    key = str(key)
+    for c in clocks:
+        if key in (str(c.get("name") or ""), str(c.get("signal") or "")):
+            return c
+    for c in clocks:
+        if key == str(c.get("domain") or ""):
+            return c
+    return None
+
+
+def _find_reset(resets: list[dict[str, Any]], key: Any) -> dict[str, Any] | None:
+    if not key:
+        return None
+    for rs in resets:
+        if str(key) in (str(rs.get("name") or ""), str(rs.get("signal") or "")):
+            return rs
+    return None
+
+
+def _domain_signals(entries: Any) -> set[str]:
+    out: set[str] = set()
+    for e in entries or []:
+        if isinstance(e, dict) and e.get("signal"):
+            out.add(str(e["signal"]))
+        elif isinstance(e, str):
+            out.add(e)
+    return out
+
+
+def validate_domains(contract: dict[str, Any], bundle: dict[str, Any],
+                     interface: dict[str, Any], r: Validation) -> None:
+    """Multi-clock/reset domain rules shared by every backend.
+
+    * every reset is bound to a declared clock of the same domain;
+    * derived clocks name a declared, non-derived source and divide_by >= 2;
+    * with more than one clock, every property names its domain explicitly;
+    * cross-domain ``response`` targets an existing, different domain;
+    * contract domains equal the domains the design inference recorded;
+    * signals sampled outside their structural domain are flagged for review.
+    """
+    design = contract.get("design") or {}
+    clocks = _clock_list(design)
+    resets = _reset_list(design)
+    bdesign = bundle.get("design") or {}
+    bclocks = bdesign.get("clocks")
+    multi = len({str(c.get("signal")) for c in clocks if c.get("signal")}) > 1 or (
+        isinstance(bclocks, list) and len(_domain_signals(bclocks)) > 1)
+
+    # derived clocks
+    for i, c in enumerate(design.get("clocks") or []):
+        if not isinstance(c, dict) or ("source" not in c and "divide_by" not in c):
+            continue
+        where = f"design.clocks[{i}]"
+        src = _find_clock(clocks, c.get("source"))
+        n = c.get("divide_by")
+        if src is None or src is c:
+            r.error("DESIGN_DERIVED_CLOCK", where,
+                    f"derived clock source {c.get('source')!r} is not a declared clock")
+        elif src.get("source") or src.get("divide_by"):
+            r.error("DESIGN_DERIVED_CLOCK", where,
+                    f"derived clock source {c.get('source')!r} is itself derived")
+        if not isinstance(n, int) or isinstance(n, bool) or n < 2:
+            r.error("DESIGN_DERIVED_CLOCK", where, "divide_by must be an integer >= 2")
+        if str(c.get("edge") or "posedge") != "posedge":
+            r.error("DESIGN_DERIVED_CLOCK", where, "a derived clock must be posedge")
+
+    # resets bound to clocks
+    for i, rs in enumerate(resets):
+        where = ("design.reset" if rs is design.get("reset")
+                 else f"design.resets[{(design.get('resets') or []).index(rs)}]")
+        clk_key = rs.get("clock")
+        if not clk_key:
+            if multi and rs is not design.get("reset"):
+                r.error("DESIGN_RESET_CLOCK", where,
+                        "with more than one clock every reset must name its `clock`")
+            continue
+        clk = _find_clock(clocks, clk_key)
+        if clk is None:
+            r.error("DESIGN_RESET_CLOCK", where, f"reset clock {clk_key!r} is not a declared clock")
+            continue
+        if rs.get("domain") and clk.get("domain") and str(rs["domain"]) != str(clk["domain"]):
+            r.error("DESIGN_RESET_CLOCK", where,
+                    f"reset domain {rs['domain']!r} != domain {clk['domain']!r} of its clock "
+                    f"{clk_key!r}")
+
+    # reset sequencing: release_after names existing resets, no self, no cycle
+    def _reset_where(rs: dict[str, Any]) -> str:
+        if rs is design.get("reset"):
+            return "design.reset"
+        return f"design.resets[{(design.get('resets') or []).index(rs)}]"
+
+    deps: dict[str, list[str]] = {}
+    for rs in resets:
+        raw = rs.get("release_after")
+        if raw is None or raw == "" or raw == []:
+            continue
+        where = _reset_where(rs)
+        names = [raw] if isinstance(raw, str) else raw if isinstance(raw, list) else None
+        if names is None or not all(isinstance(n, str) and n for n in names):
+            r.error("DESIGN_RESET_ORDER", where,
+                    "release_after must be a reset name or a list of reset names")
+            continue
+        me = str(rs.get("signal") or "")
+        for n in names:
+            other = _find_reset(resets, n)
+            if other is None:
+                r.error("DESIGN_RESET_ORDER", where,
+                        f"release_after names unknown reset {n!r}")
+            elif other is rs or str(other.get("signal")) == me:
+                r.error("DESIGN_RESET_ORDER", where, "a reset cannot be released after itself")
+            else:
+                deps.setdefault(me, []).append(str(other.get("signal")))
+    state: dict[str, int] = {}
+
+    def _cycle_from(node: str, path: list[str]) -> list[str] | None:
+        state[node] = 1
+        for nxt in deps.get(node, []):
+            if state.get(nxt) == 1:
+                return path + [node, nxt]
+            if state.get(nxt) is None:
+                found = _cycle_from(nxt, path + [node])
+                if found:
+                    return found
+        state[node] = 2
+        return None
+
+    for node in sorted(deps):
+        if state.get(node) is None:
+            cyc = _cycle_from(node, [])
+            if cyc:
+                r.error("DESIGN_RESET_ORDER", "design.resets",
+                        "release_after order has a cycle: " + " -> ".join(cyc))
+                break
+
+    # contract domains == inferred design domains
+    for key, mine in (("clocks", clocks), ("resets", resets)):
+        theirs = bdesign.get(key)
+        if not isinstance(theirs, list) or not theirs:
+            continue
+        a, b = _domain_signals(mine), _domain_signals(theirs)
+        if a != b:
+            r.error("DESIGN_DOMAINS_MISMATCH", f"design.{key}",
+                    f"contract {key} {sorted(a)} != design {key} {sorted(b)} "
+                    f"(missing in contract: {sorted(b - a)}; extra in contract: {sorted(a - b)})")
+
+    # spec models: explicit domain with several clocks, no cross-domain next
+    models = [m for m in contract.get("models") or [] if isinstance(m, dict) and m.get("name")]
+    model_home: dict[str, dict[str, Any] | None] = {}
+    for m in models:
+        where = f"model {m.get('name')}"
+        if m.get("domain") and _find_clock(clocks, m.get("domain")) is None:
+            r.error("MODEL_DOMAIN", where, f"domain {m.get('domain')!r} is not a declared domain")
+        if m.get("clock") and _find_clock(clocks, m.get("clock")) is None:
+            r.error("MODEL_DOMAIN", where, f"clock {m.get('clock')!r} is not a declared clock")
+        if m.get("reset") and _find_reset(resets, m.get("reset")) is None:
+            r.error("MODEL_DOMAIN", where, f"reset {m.get('reset')!r} is not a declared reset")
+        if multi and not m.get("domain") and not m.get("clock"):
+            r.error("MODEL_DOMAIN_REQUIRED", where,
+                    "the design has more than one clock; name the model's `domain` or `clock`")
+        model_home[str(m["name"])] = (_find_clock(clocks, m.get("clock"))
+                                      or _find_clock(clocks, m.get("domain"))
+                                      or (clocks[0] if clocks else None))
+    for m in models:
+        home = model_home.get(str(m["name"]))
+        for ident in sorted(set(expr_identifiers(str(m.get("next") or "")))):
+            other = model_home.get(ident, False)
+            if other is False or home is None or other is None:
+                continue
+            if str(other.get("signal")) != str(home.get("signal")):
+                r.error("MODEL_DOMAIN", f"model {m['name']}.next",
+                        f"model {ident!r} belongs to clock {other.get('signal')!r} but "
+                        f"{m['name']!r} is clocked by {home.get('signal')!r}; a model may only "
+                        "read models of its own clock domain")
+
+    domains_of_signal = (bundle.get("interface") or {}).get("signal_domains") or {}
+    for i, prop in enumerate(contract.get("properties") or []):
+        if not isinstance(prop, dict):
+            continue
+        pid = str(prop.get("id") or i)
+        where = f"property {pid}"
+        if prop.get("domain") and _find_clock(clocks, prop.get("domain")) is None:
+            r.error("PROP_DOMAIN", where, f"domain {prop.get('domain')!r} is not a declared domain")
+        if multi and not prop.get("domain") and not prop.get("clock"):
+            r.error("PROP_DOMAIN_REQUIRED", where,
+                    "the design has more than one clock; name the property's `domain` or "
+                    "`clock` explicitly (there is no default domain)")
+        src = _find_clock(clocks, prop.get("clock")) or _find_clock(clocks, prop.get("domain")) \
+            or (clocks[0] if clocks else None)
+
+        dst = None
+        xkeys = [k for k in ("response_domain", "response_clock", "response_reset") if prop.get(k)]
+        if xkeys:
+            if prop.get("kind") != "response":
+                r.error("PROP_RESPONSE_DOMAIN", where,
+                        f"{', '.join(xkeys)} is only allowed on kind response")
+            dkey = prop.get("response_domain")
+            ckey = prop.get("response_clock")
+            if not dkey and not ckey:
+                r.error("PROP_RESPONSE_DOMAIN", where,
+                        "response_reset needs response_domain or response_clock")
+            dst = _find_clock(clocks, dkey) if dkey else None
+            if dkey and dst is None:
+                r.error("PROP_RESPONSE_DOMAIN", where,
+                        f"response_domain {dkey!r} is not a declared domain")
+            if ckey:
+                cdst = _find_clock(clocks, ckey)
+                if cdst is None:
+                    r.error("PROP_RESPONSE_DOMAIN", where,
+                            f"response_clock {ckey!r} is not a declared clock")
+                elif dst is not None and cdst is not dst:
+                    r.error("PROP_RESPONSE_DOMAIN", where,
+                            "response_domain and response_clock name different clocks")
+                dst = dst or cdst
+            if prop.get("response_reset") and _find_reset(resets, prop["response_reset"]) is None:
+                r.error("PROP_RESPONSE_DOMAIN", where,
+                        f"response_reset {prop['response_reset']!r} is not a declared reset")
+            if dst is not None and src is not None and str(dst.get("signal")) == str(src.get("signal")):
+                r.error("PROP_RESPONSE_DOMAIN", where,
+                        "response_domain must differ from the property's own domain")
+
+        if src is not None and model_home:
+            for key in ("when", "trigger", "expr", "response", "signal"):
+                home = dst if (key == "response" and dst is not None) else src
+                for ident in sorted(set(expr_identifiers(str(prop.get(key) or "")))):
+                    mh = model_home.get(ident)
+                    if mh is not None and str(mh.get("signal")) != str(home.get("signal")):
+                        r.warn("EXPR_CROSS_DOMAIN", f"{where}.{key}",
+                               f"spec model {ident!r} is clocked by {mh.get('signal')!r} but "
+                               f"sampled on {home.get('signal')!r}; review the asynchronous "
+                               "sampling")
+        if not domains_of_signal or src is None:
+            continue
+        for key in ("when", "trigger", "expr", "response"):
+            text = str(prop.get(key) or "")
+            if not text.strip():
+                continue
+            home = dst if (key == "response" and dst is not None) else src
+            aliases = _clock_aliases(home)
+            for ident in sorted(set(expr_identifiers(text))):
+                doms = domains_of_signal.get(ident)
+                if not doms:
+                    continue
+                doms = {str(d) for d in (doms if isinstance(doms, list) else [doms])}
+                if not doms & aliases:
+                    r.warn("EXPR_CROSS_DOMAIN", f"{where}.{key}",
+                           f"signal {ident!r} belongs to domain(s) {sorted(doms)} but is sampled "
+                           f"in domain {sorted(aliases)}; asynchronous sampling of another "
+                           "domain's signal is only legitimate for synchronizer outputs -- review it")
 
 
 def _check_evidence(ev: dict[str, Any], where: str, root: Path, bundle: dict[str, Any],
@@ -1344,13 +1855,29 @@ def _check_evidence(ev: dict[str, Any], where: str, root: Path, bundle: dict[str
     if not found:
         result.error("EVIDENCE_SECTION", where,
                      f"evidence.section {section!r} is neither a line range nor a "
-                     "heading in the specification")
+                     "heading whose text exactly matches in the specification")
         return
-    selected = "\n".join(spec_text.splitlines()[start:end])
+    spec_lines = spec_text.splitlines()
+    source_lines = ev.get("source_lines")
+    if source_lines not in (None, "", []):
+        rng = _line_range(source_lines)
+        if rng is None or rng[0] > len(spec_lines):
+            result.error("EVIDENCE_SOURCE_LINES", where,
+                         f"evidence.source_lines {source_lines!r} is not a valid line range "
+                         "of the specification")
+            return
+        if rng[0] - 1 < start or min(rng[1], len(spec_lines)) > end:
+            result.error("EVIDENCE_SOURCE_LINES", where,
+                         f"evidence.source_lines {source_lines!r} lies outside the declared "
+                         f"section {section!r} (lines {start + 1}-{end})")
+            return
+        start, end = rng[0] - 1, min(rng[1], len(spec_lines))
+    selected = "\n".join(spec_lines[start:end])
     if normalize_text(quote) not in normalize_text(selected):
         result.error("EVIDENCE_OUTSIDE_SOURCE", where,
-                     f"evidence quote is not verbatim inside the declared section "
-                     f"{section!r}: {quote[:160]!r}")
+                     f"evidence quote is not verbatim inside the declared "
+                     f"{'source_lines' if source_lines not in (None, '', []) else 'section'} "
+                     f"{source_lines or section!r}: {quote[:160]!r}")
 
 
 def _bundle_is_current(manifest: dict[str, Any], paths: dict[str, Path]) -> bool:
@@ -1484,7 +2011,7 @@ def write_contract_markdown(manifest: dict[str, Any], contract: dict[str, Any],
                             bundle: dict[str, Any] | None = None,
                             validation: Validation | None = None) -> Path:
     root = project_root(manifest)
-    out = root / "formal" / "reports" / "formal_contract.md"
+    out = Path(manifest["_paths"]["reports"]) / "formal_contract.md"
     write_text(out, render_contract_markdown(contract, bundle, validation))
     return out
 

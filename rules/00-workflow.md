@@ -1,32 +1,31 @@
 # Workflow rules
 
-1. The ordered pipeline is
-   `rules -> extract -> contract -> render -> run -> review -> regress`.
-   `fv.py all` / `fv.py pipeline` is the canonical entry point. Individual
-   commands record their step but do not replace the ordered run for signoff.
-2. The project rule files under `formal/rules/` are generated from the skill
-   and checked before extraction. A hand-edited rule file fails the pipeline;
-   regenerate it instead of editing it.
-3. `extract` is the only place where feature and requirement statements are
-   decided. It reads `{{SPEC}}` and writes `formal/spec/requirements.md` plus
-   `formal/spec/requirements.json`.
-4. Every requirement must have a feature, a source line, a verbatim evidence
-   quote and a clarity value.
-5. Only `clear` requirements may be `formalized`. Anything else produces a
-   question in `formal/reports/questions.md` and must be
-   `partially_formalized`, an `assumption`, `not_formalizable` or
-   `out_of_scope`. A blocking question stops the pipeline before the contract.
-6. The contract is validated before rendering. Rendering before validation is
-   not a supported workflow. The bundle is rebuilt from the current extraction
-   and RTL before validation.
-7. **Compulsory human gate before run/signoff:** generated SVA/properties must be
-   human-reviewed. Review `formal/reports/sva_catalog.md` (results not required)
-   and/or generated SVA files, then record acceptance with
-   `fv.py approve-sva --design ... --reviewer ...`. Stale approvals are rejected.
-8. A failing run never updates the regression baseline without `--force`, and
-   a review with errors never updates it unless `--allow-review-errors` is an
-   explicit, documented exception.
-9. Do not edit files under `formal/build`, `formal/src/generated`,
-   `formal/results` or `formal/reports`; they are regenerated.
-10. Do not edit `formal/rules/*`; the files are generated from the skill and
-    their hashes are recorded in every bundle and result.
+1. The flow is: backend preflight -> spec analysis of `{{SPEC}}` (LLM, `spec_analysis.json`)
+   -> `fv.py analyze` (inventory, evidence, one engine project per target,
+   contract validation, render, the two review reports) -> optional pre-review
+   run -> human approval of the SVA catalog -> `fv.py all` (per-target run,
+   review, reports). `fv.py all` / `fv.py pipeline` is the
+   canonical entry point. Individual commands record their step but do not
+   replace the ordered run for signoff.
+2. Q3AFORMAL is the default backend. When the selected backend is unavailable
+   the CLI exits with code 3 (`BACKEND_UNAVAILABLE`). The agent must ask the
+   user to install Q3AFORMAL or to choose SymbiYosys, Yosys or a commercial
+   backend. It never switches backend on its own.
+3. The project rule files under `formal/rules/` are generated from the skill
+   and checked before extraction. A hand-edited rule file fails the pipeline.
+4. The spec analysis is the only place where spec points are interpreted. The
+   per-target requirement and contract files under `formal/targets/` are
+   generated from it and are never edited by hand.
+5. A spec point the spec does not settle is partial or not formalizable, with
+   the missing information, its owner (spec, rtl or engineer) and a
+   recommendation in the formalizability report. The formal-sva agent must not
+   answer it, guess behaviour or edit the spec/RTL.
+6. Each target contract is validated before rendering. The main functions of
+   every Mandatory feature must be checked by assertions on a suitable target.
+7. Human gate: a human reviews `formal/reports/sva_catalog.md` and runs
+   `fv.py approve-sva` (the digest is confirmed by typing or `--confirm`). The
+   agent never runs it. Stale approvals are rejected.
+8. A failing run, a failing comparison or a review with errors never updates the
+   regression baseline without an explicit, documented flag.
+9. Do not edit `formal/build`, `formal/src/generated`, `formal/results`,
+   `formal/reports` or `formal/rules`; they are regenerated.

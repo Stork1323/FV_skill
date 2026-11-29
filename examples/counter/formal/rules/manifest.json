@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-11-24T09:47:08+00:00",
+  "generated_at": "2026-11-29T07:33:12+00:00",
   "generated_by": "formal-sva/fv_rules.py",
   "skill_version": "2.0.0",
   "design": "counter",
@@ -8,16 +8,16 @@
   "spec": "spec/spec.md",
   "spec_sha256": "ff7caa42d3d91f43a18e4dbff0935d47b4cdf418fecf07cf7c6eea3ed3291177",
   "tools": "formal/tools.json",
-  "tools_sha256": "5b75cd23599a2abc4769428df996cf43d3ef9d01d0dfe1013e5697be0ce40406",
+  "tools_sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8",
   "files": {
-    "00-workflow.md": "f3dd1e7f6172e1026863b933beb680932bf9aa555c9da1b95454a32357a59e70",
-    "10-extraction.md": "defca5f375ac7cee6e0edb713747dcf936fc23008c1777f923acd91039500b42",
-    "20-contract.md": "39bd59ed1ac2bbea065d395a30e12ffb0c4768008aa0268b1244970cc6725b99",
-    "30-sva.md": "f0e78f0d2fc8fd2870efc37d2fc122137b2517e9da170fd7b12e1420984434f1",
-    "40-run.md": "ab585234d314fce7056eada04ceee0a841263a522cff52638b4070ee3b90821a",
-    "50-review.md": "2b45c8dde46b28c81f8beebf4301197aa9e9476232f05847584d2ef9d80963ea",
-    "60-report.md": "3b035e9dc8ad8370a4d831753e5cfabb302f36a3083b7e82ee4a5144330c9ffb",
-    "70-regression.md": "5191d54c1f5fde1478a4455c9678dd0fc7068416d1a7228b5605c8551dbd7452"
+    "00-workflow.md": "2a2409418e304974cdf731132bf6900201f575f1f035d67ea8bdce251a8d86bf",
+    "10-extraction.md": "5e1bf8ce285f59288ea79aa6e7ea615f776bcb64219066643490e9ad740dac0e",
+    "20-contract.md": "71377dd443e686a0321fd2f57a695b22333df33d07290c143eb7f29cf6afef06",
+    "30-sva.md": "a05fb7ca97dcf5c42346694f4f799a3d610c11e7a0575cb8a2d320811c30d356",
+    "40-run.md": "c6bb772a4e42714ea7cd23bfd336b37cd5696c6892ae716c00ef18d2b62ca44a",
+    "50-review.md": "294aa96406a849b0ea97bb4ab8677ca5539daa604359bd3af35deb013aaf51e2",
+    "60-report.md": "c6aed95b853930ecd968e6be670ccd3ca82a2311457927b2762b41687932e7c4",
+    "70-regression.md": "ad0995db6a56cd21a11338afb5e1cf42e893d0d5cc451bcf1cb50017f8dd9070"
   },
-  "rules_sha256": "fdaf3dc78ee66abd65ab28ec92ddf779c60fc04ac2788047595a801b1dce32c9"
+  "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f"
 }

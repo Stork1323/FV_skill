@@ -4,7 +4,7 @@
     "dual_clock": {
       "attributes": {
         "top": "00000000000000000000000000000001",
-        "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:2.1-39.10"
+        "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:2.1-39.10"
       },
       "ports": {
         "clk_a": {
@@ -41,7 +41,7 @@
         }
       },
       "cells": {
-        "$/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:19$logic_not$2": {
+        "$/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:19$logic_not$2": {
           "hide_name": 1,
           "type": "$logic_not",
           "parameters": {
@@ -50,7 +50,7 @@
             "Y_WIDTH": "00000000000000000000000000000001"
           },
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:19.9-19.17"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:19.9-19.17"
           },
           "port_directions": {
             "A": "input",
@@ -61,7 +61,7 @@
             "Y": [ 10 ]
           }
         },
-        "$/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:25$logic_not$4": {
+        "$/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:25$logic_not$4": {
           "hide_name": 1,
           "type": "$logic_not",
           "parameters": {
@@ -70,7 +70,7 @@
             "Y_WIDTH": "00000000000000000000000000000001"
           },
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:25.9-25.17"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:25.9-25.17"
           },
           "port_directions": {
             "A": "input",
@@ -168,7 +168,7 @@
           },
           "attributes": {
             "always_ff": "00000000000000000000000000000001",
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           },
           "port_directions": {
             "ARST": "input",
@@ -194,7 +194,7 @@
           },
           "attributes": {
             "always_ff": "00000000000000000000000000000001",
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           },
           "port_directions": {
             "ARST": "input",
@@ -220,7 +220,7 @@
           },
           "attributes": {
             "always_ff": "00000000000000000000000000000001",
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           },
           "port_directions": {
             "ARST": "input",
@@ -246,7 +246,7 @@
           },
           "attributes": {
             "always_ff": "00000000000000000000000000000001",
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:18.3-21.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:18.3-21.6"
           },
           "port_directions": {
             "ARST": "input",
@@ -268,7 +268,7 @@
             "WIDTH": "00000000000000000000000000000001"
           },
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:32.11-32.21|/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:32.7-32.37"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:32.11-32.21|/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:32.7-32.37"
           },
           "port_directions": {
             "A": "input",
@@ -290,7 +290,7 @@
             "WIDTH": "00000000000000000000000000000001"
           },
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:20.14-20.19|/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:20.10-20.35"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:20.14-20.19|/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:20.10-20.35"
           },
           "port_directions": {
             "A": "input",
@@ -307,46 +307,46 @@
         }
       },
       "netnames": {
-        "$/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:19$logic_not$2_Y": {
+        "$/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:19$logic_not$2_Y": {
           "hide_name": 1,
           "bits": [ 10 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:19.9-19.17"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:19.9-19.17"
           }
         },
-        "$/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:25$logic_not$4_Y": {
+        "$/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:25$logic_not$4_Y": {
           "hide_name": 1,
           "bits": [ 11 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:25.9-25.17"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:25.9-25.17"
           }
         },
         "$0\\ack_b[0:0]": {
           "hide_name": 1,
           "bits": [ 17 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           }
         },
         "$0\\req_a[0:0]": {
           "hide_name": 1,
           "bits": [ 18 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:18.3-21.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:18.3-21.6"
           }
         },
         "$0\\req_b_meta[0:0]": {
           "hide_name": 1,
           "bits": [ 8 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           }
         },
         "$0\\req_b_sync[0:0]": {
           "hide_name": 1,
           "bits": [ 16 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:24.3-34.6"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:24.3-34.6"
           }
         },
         "$auto$rtlil.cc:3197:Not$10": {
@@ -425,84 +425,84 @@
           "hide_name": 0,
           "bits": [ 7 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:15.9-15.14"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:15.9-15.14"
           }
         },
         "clk_a": {
           "hide_name": 0,
           "bits": [ 2 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:3.16-3.21"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:3.16-3.21"
           }
         },
         "clk_b": {
           "hide_name": 0,
           "bits": [ 4 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:5.16-5.21"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:5.16-5.21"
           }
         },
         "dbg_req_a": {
           "hide_name": 0,
           "bits": [ 8 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:9.16-9.25"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:9.16-9.25"
           }
         },
         "dbg_req_b_sync": {
           "hide_name": 0,
           "bits": [ 9 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:10.16-10.30"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:10.16-10.30"
           }
         },
         "i_req": {
           "hide_name": 0,
           "bits": [ 6 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:7.16-7.21"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:7.16-7.21"
           }
         },
         "o_ack": {
           "hide_name": 0,
           "bits": [ 7 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:8.16-8.21"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:8.16-8.21"
           }
         },
         "req_a": {
           "hide_name": 0,
           "bits": [ 8 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:12.9-12.14"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:12.9-12.14"
           }
         },
         "req_b_meta": {
           "hide_name": 0,
           "bits": [ 16 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:13.9-13.19"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:13.9-13.19"
           }
         },
         "req_b_sync": {
           "hide_name": 0,
           "bits": [ 9 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:14.9-14.19"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:14.9-14.19"
           }
         },
         "rst_a_n": {
           "hide_name": 0,
           "bits": [ 3 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:4.16-4.23"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:4.16-4.23"
           }
         },
         "rst_b_n": {
           "hide_name": 0,
           "bits": [ 5 ],
           "attributes": {
-            "src": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/src/rtl/dual_clock.sv:6.16-6.23"
+            "src": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/src/rtl/dual_clock.sv:6.16-6.23"
           }
         }
       }

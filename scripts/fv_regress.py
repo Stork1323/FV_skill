@@ -40,7 +40,36 @@ from fv_run import run_all, triage, write_artifacts
 BASELINE_SCHEMA_VERSION = "1.0"
 REGRESSION_SCHEMA_VERSION = "1.0"
 
-WARN_STATUSES = {"UNREACHABLE", "VACUOUS", "ASSUMED_UNCHECKED"}
+WARN_STATUSES = {"UNREACHABLE", "VACUOUS", "ASSUMED_UNCHECKED", "VACUOUS_PASS"}
+
+# Ranks that override fv_common.STATUS_ORDER for regression purposes.
+# VACUOUS_PASS (the assertion passed but its activation was never reached) is
+# weaker evidence than a bounded pass, but better than a counterexample.
+_RANK_OVERRIDES = {"VACUOUS_PASS": 2.5}
+
+
+def _rank(status: Any) -> float:
+    key = str(status) if status is not None else ""
+    if key in _RANK_OVERRIDES:
+        return _RANK_OVERRIDES[key]
+    return float(status_rank(key))
+
+
+_RUN_CONFIG_KEYS = ("effective_depth", "backend", "engine")
+
+
+def _run_config(x: dict[str, Any]) -> dict[str, Any]:
+    """Execution settings that change what a status means (depth, tool)."""
+    if isinstance(x.get("run_config"), dict):
+        return {k: v for k, v in x["run_config"].items() if v is not None}
+    config = x.get("config") if isinstance(x.get("config"), dict) else {}
+    out = {
+        "effective_depth": x.get("effective_depth") if x.get("effective_depth") is not None
+        else config.get("depth"),
+        "backend": config.get("backend") or x.get("backend"),
+        "engine": x.get("engine") or config.get("engine"),
+    }
+    return {k: v for k, v in out.items() if v is not None}
 
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -81,6 +110,9 @@ def _status_table(items: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
                 entry[key] = x[key]
         if isinstance(x.get("artifact_hashes"), dict):
             entry["assumption_set_sha256"] = x["artifact_hashes"].get("assumption_set_sha256")
+        run_config = _run_config(x)
+        if run_config:
+            entry["run_config"] = run_config
         out[str(x.get("id"))] = entry
     return out
 
@@ -146,7 +178,7 @@ def _semantic_weakening(base: dict[str, Any], current: dict[str, Any]) -> str | 
     ctrig = _norm_expr(g(csem, "trigger"))
     if btrig and ctrig in _FALSEY_EXPR:
         return "trigger became false"
-    if btrig and not ctrig and str(g(csem, "kind")) in {"next", "bounded_response", "stability", "change"}:
+    if btrig and not ctrig and str(g(csem, "kind")) in {"next", "response", "stability"}:
         return "trigger removed"
 
     bresp = _norm_expr(g(bsem, "response") or g(bsem, "expr"))
@@ -161,7 +193,7 @@ def _semantic_weakening(base: dict[str, Any], current: dict[str, Any]) -> str | 
         if bresp != cresp or bwhen != cwhen:
             return "assumption semantics changed"
 
-    if str(g(bsem, "kind")) == "bounded_response" and str(g(csem, "kind")) == "bounded_response":
+    if str(g(bsem, "kind")) == "response" and str(g(csem, "kind")) == "response":
         try:
             bmin, bmax = int(g(bsem, "min_delay", 0) or 0), int(g(bsem, "max_delay", 0) or 0)
             cmin, cmax = int(g(csem, "min_delay", 0) or 0), int(g(csem, "max_delay", 0) or 0)
@@ -204,11 +236,18 @@ def _change(base: dict[str, Any] | str | None,
     if bash and cash and bash != cash:
         semantic_changed = True
 
+    # The same status under a smaller depth or another tool/engine is not the
+    # same evidence: compare the execution settings recorded on both sides.
+    brun, crun = _run_config(base), _run_config(current)
+    for key in _RUN_CONFIG_KEYS:
+        if brun.get(key) is not None and crun.get(key) is not None and brun[key] != crun[key]:
+            semantic_changed = True
+
     weakening = None if legacy else _semantic_weakening(base, current)
     if weakening:
         return "REGRESSION"
 
-    rb, rc = status_rank(bstatus), status_rank(cstatus)
+    rb, rc = _rank(bstatus), _rank(cstatus)
     if rc > rb:
         return "REGRESSION"
     if rc < rb:
@@ -496,10 +535,10 @@ def regress_design(manifest: dict[str, Any],
                    allow_review_errors: bool = False, run: bool = False,
                    depth: int | None = None,
                    timeout_s: int | None = None, jobs: int | None = None,
-                   quiet: bool = False) -> dict[str, Any]:
+                   quiet: bool = False, backend_override: str | None = None) -> dict[str, Any]:
     if run:
         run_all(manifest, Path(contract_path) if contract_path else None,
-                depth, timeout_s, jobs, quiet=quiet)
+                depth, timeout_s, jobs, quiet=quiet, backend_override=backend_override)
     results = _load_results(manifest, results_path)
     from fv_run import check_results_binding
     binding_errors = check_results_binding(results, manifest,
@@ -538,14 +577,32 @@ def regress_design(manifest: dict[str, Any],
             raise FvError(
                 "refusing to update the baseline from a failing verification run; "
                 "fix the failure or pass --force")
+        if report is not None and report.get("overall") == "FAIL" and not force:
+            # e.g. a removed or semantically changed error-severity property:
+            # overwriting the baseline would silently accept the loss.
+            doc = dict(report)
+            blocking_rows = [r["id"] for r in (report.get("properties") or []) if r.get("blocking")]
+            doc.update({
+                "overall": "FAIL",
+                "baseline_updated": False,
+                "update_refused": (
+                    "regression comparison is FAIL (blocking: "
+                    + (", ".join(blocking_rows) or "verification")
+                    + "); pass --force to accept it as the new baseline"),
+            })
+            if not quiet:
+                print(f"baseline: not updated ({doc['update_refused']})")
+            return doc
         review_blocked = (
             (results.get("review") or {}).get("overall") == "ACTION_REQUIRED"
             and not allow_review_errors
         )
         from fv_run import compute_signoff
         signoff = compute_signoff(results, manifest, allow_review_errors=allow_review_errors)
-        signoff_blocked = (not signoff.get("strict_signoff_ready", True)
-                           and not force)
+        # The baseline records honest statuses (BMC_PASS included) and blocks on
+        # anything signoff blocks; full proof closure (strict) is a signoff
+        # question, not a precondition for recording a baseline.
+        signoff_blocked = (not signoff.get("signoff_ready", True) and not force)
         if review_blocked:
             if report is None and baseline_exists:
                 report = compare(results, baseline)  # type: ignore[arg-type]
@@ -570,7 +627,7 @@ def regress_design(manifest: dict[str, Any],
             doc.update({
                 "overall": "FAIL",
                 "baseline_updated": False,
-                "update_refused": f"strict signoff not ready: {reasons}",
+                "update_refused": f"signoff not ready: {reasons}",
                 "signoff": signoff,
             })
             if not quiet:
@@ -651,6 +708,10 @@ def regress_suite(suite_path: str | Path, update: bool = False, force: bool = Fa
         name = entry["name"]
         try:
             manifest = load_manifest(entry["design"])
+            if update:
+                # Same compulsory human gate as the single-design --update path.
+                from fv_pipeline import check_sva_approval
+                check_sva_approval(manifest, strict=True)
             rep = regress_design(manifest, entry.get("baseline"), update=update,
                                  force=force, run=run,
                                  allow_review_errors=allow_review_errors, quiet=quiet)

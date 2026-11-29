@@ -13,6 +13,7 @@ skill scripts.
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from pathlib import Path
@@ -45,6 +46,9 @@ DEFAULT_TOOLS: dict[str, Any] = {
             "engine": "pdr",
             "profile": "Q3A-P0-R0.9.1",
             "timeout_s": 300,
+            "profile_auto": True,
+            "reset_model": "monotonic",
+            "event_bmc_frames": 16,
         },
         "symbiyosys": {
             "kind": "symbiyosys",
@@ -115,30 +119,27 @@ def load_tools(manifest: dict[str, Any], create: bool = True) -> dict[str, Any]:
     backends = tools.get("backends")
     if not isinstance(backends, dict) or not backends:
         raise FvError(f"{path}: `backends` must be a non-empty object")
-    changed = False
+    # Normalise in memory only.  A committed tools.json is user configuration:
+    # the skill never rewrites it behind the user's back.
     if "q3aformal" not in backends:
         backends["q3aformal"] = dict(DEFAULT_TOOLS["backends"]["q3aformal"])
-        changed = True
     if not tools.get("default"):
         tools["default"] = DEFAULT_BACKEND
-        changed = True
-    # Migrate old defaults to Q3AFORMAL; explicit non-default selections are kept.
-    if tools.get("default") in ("yosys", "symbiyosys"):
-        tools["default"] = DEFAULT_BACKEND
-        changed = True
     if tools["default"] not in backends:
         raise FvError(
             f"{path}: default backend {tools['default']!r} is not in `backends` "
             f"({', '.join(sorted(backends))})"
         )
-    if changed:
-        write_json(path, tools)
     return tools
 
 
 def backend_name(manifest: dict[str, Any], tools: dict[str, Any],
                  override: str | None = None) -> str:
-    """CLI override > manifest formal.backend > tools.json default."""
+    """CLI override > design.json formal.backend > tools.json default.
+
+    The tools default is Q3AFORMAL.  An explicit choice (CLI or design.json) is
+    always honoured; the skill never silently switches to another backend.
+    """
     if override and override != "auto":
         name = override
     else:
@@ -162,6 +163,19 @@ def backend_config(tools: dict[str, Any], name: str) -> dict[str, Any]:
     return cfg
 
 
+Q3AFORMAL_NAMES = ("q3aformal-sourcecheck", "q3aformal")
+
+
+def _q3aformal_search_dirs(cfg: dict[str, Any]) -> list[Path]:
+    dirs: list[Path] = []
+    for raw in cfg.get("search_paths") or []:
+        dirs.append(Path(os.path.expanduser(str(raw))))
+    home = os.environ.get("Q3AFORMAL_HOME")
+    if home:
+        dirs += [Path(home) / "bin", Path(home)]
+    return dirs
+
+
 def executable(cfg: dict[str, Any]) -> str | None:
     exe = cfg.get("executable")
     if not exe:
@@ -170,10 +184,15 @@ def executable(cfg: dict[str, Any]) -> str | None:
     if found:
         return found
     if cfg.get("kind") == "q3aformal":
-        for alt in ("q3aformal-sourcecheck", "q3aformal"):
+        for alt in Q3AFORMAL_NAMES:
             found = shutil.which(alt)
             if found:
                 return found
+        for d in _q3aformal_search_dirs(cfg):
+            for name in (str(exe), *Q3AFORMAL_NAMES):
+                cand = d / name
+                if cand.is_file() and os.access(cand, os.X_OK):
+                    return str(cand)
     return None
 
 
@@ -218,35 +237,112 @@ def backend_version(cfg: dict[str, Any]) -> str:
     try:
         res = run_cmd([exe, *flags], cwd=Path(exe).parent, timeout_s=15)
         text = " ".join((res.get("output") or "").split())
-        return text[:200]
+        return text[:4000]
     except Exception:
         return ""
 
 
-def ensure_runnable(manifest: dict[str, Any], tools: dict[str, Any],
-                    name: str) -> dict[str, Any]:
-    cfg = backend_config(tools, name)
+class BackendUnavailable(FvError):
+    """The selected backend cannot run.  This is a user decision, never a fallback.
+
+    The CLI exits with code 3 and prints the options; the agent must ask the
+    user which one to take (install the tool, or switch backend explicitly).
+    """
+
+    def __init__(self, message: str, decision: dict[str, Any]):
+        super().__init__(message)
+        self.decision = decision
+
+
+EXIT_BACKEND_UNAVAILABLE = 3
+
+
+def _unavailable_reason(cfg: dict[str, Any]) -> str:
     kind = cfg.get("kind")
     if kind == "command" and cfg.get("enabled") is False:
-        raise FvError(
-            f"backend {name!r} is disabled in {rel_to(project_root(manifest), tools_path(manifest))}; "
-            "set enabled=true and fill its command template"
-        )
+        return "the backend is disabled in formal/tools.json (enabled=false)"
+    if kind == "command" and not cfg.get("command"):
+        return "the backend has no `command` template in formal/tools.json"
+    tried = [str(cfg.get("executable"))]
+    if kind == "q3aformal":
+        tried += [n for n in Q3AFORMAL_NAMES if n not in tried]
+        where = ", ".join(str(d) for d in _q3aformal_search_dirs(cfg)) or "Q3AFORMAL_HOME unset"
+        return f"no executable found on PATH (tried {', '.join(tried)}; search dirs: {where})"
+    return f"executable {cfg.get('executable')!r} not found on PATH"
+
+
+def backend_decision(manifest: dict[str, Any], tools: dict[str, Any],
+                     name: str) -> dict[str, Any]:
+    """Describe the unavailable backend and the options the user can choose."""
+    cfg = backend_config(tools, name)
+    options: list[dict[str, Any]] = []
+    if cfg.get("kind") == "q3aformal" or name == "q3aformal":
+        options.append({
+            "id": "install_q3aformal",
+            "label": "Install Q3AFORMAL (default backend)",
+            "action": ("Install/build Q3AFORMAL and put `q3aformal-sourcecheck` (or `q3aformal`) "
+                       "on PATH, or set Q3AFORMAL_HOME / tools.json backends.q3aformal.search_paths; "
+                       "then re-run the same command."),
+        })
+    for alt, row in (tools.get("backends") or {}).items():
+        if alt == name or not isinstance(row, dict):
+            continue
+        acfg = backend_config(tools, alt)
+        ok = available(acfg)
+        if acfg.get("kind") == "command":
+            action = (f"Configure `{alt}` in formal/tools.json (enabled=true, command, "
+                      "script_template, result_pattern verified on known PASS/FAIL logs), "
+                      f"then re-run with `--backend {alt}`.")
+            label = f"Use commercial/command backend `{alt}`"
+        else:
+            action = f"Re-run with `--backend {alt}` (or set formal.backend in design.json)."
+            label = f"Switch to `{alt}`"
+        options.append({"id": f"switch_{alt}", "label": label, "backend": alt,
+                        "available": ok, "action": action})
+    return {
+        "schema_version": "1.0",
+        "status": "USER_DECISION_REQUIRED",
+        "backend": name,
+        "reason": _unavailable_reason(cfg),
+        "rule": ("The agent must ask the user which option to take. It must not install "
+                 "tools, switch backend, or report any verification result on its own."),
+        "options": options,
+    }
+
+
+def format_decision(decision: dict[str, Any]) -> str:
+    lines = [
+        f"BACKEND_UNAVAILABLE: formal backend {decision['backend']!r} cannot run: "
+        f"{decision['reason']}.",
+        "USER DECISION REQUIRED - ask the user; do not choose automatically:",
+    ]
+    for i, opt in enumerate(decision.get("options") or [], 1):
+        avail = ""
+        if "available" in opt:
+            avail = " [available]" if opt["available"] else " [not available here]"
+        lines.append(f"  {i}. {opt['label']}{avail}: {opt['action']}")
+    return "\n".join(lines)
+
+
+def ensure_runnable(manifest: dict[str, Any], tools: dict[str, Any],
+                    name: str) -> dict[str, Any]:
+    """Return the backend config, or raise BackendUnavailable (never falls back)."""
+    cfg = backend_config(tools, name)
     if not available(cfg):
-        hint = ""
-        if kind == "q3aformal":
-            hint = (" Install/build Q3AFORMAL and ensure q3aformal-sourcecheck is on PATH, "
-                    "or select 'symbiyosys'/'yosys' backend in formal/tools.json.")
-        elif kind == "symbiyosys":
-            hint = (" Install OSS CAD Suite (which provides sby) or select the "
-                    "'yosys'/'q3aformal' backend in formal/tools.json.")
-        elif kind == "command":
-            hint = " Fill the backend's `command` template in formal/tools.json."
-        raise FvError(
-            f"backend {name!r} is not available"
-            + (f" (executable {cfg.get('executable')!r} not found)" if cfg.get("executable") else "")
-            + "." + hint
-        )
+        decision = backend_decision(manifest, tools, name)
+        try:
+            out = Path(manifest["_paths"]["reports"]) / "backend_decision.json"
+            write_json(out, decision)
+            decision["artifact"] = rel_to(project_root(manifest), out)
+        except Exception:
+            pass
+        raise BackendUnavailable(format_decision(decision), decision)
+    try:
+        stale = Path(manifest["_paths"]["reports"]) / "backend_decision.json"
+        if stale.is_file():
+            stale.unlink()
+    except Exception:
+        pass
     return cfg
 
 

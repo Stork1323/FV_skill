@@ -1,0 +1,152 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-11-29T07:28:38+00:00",
+  "generated_by": "formal-sva/fv_extract.py",
+  "design": {
+    "name": "cdc_handshake",
+    "top": "cdc_handshake",
+    "spec": "spec/spec.md",
+    "spec_sha256": "a2f732923506b488d42bd2cf5dec552c4121920a2df07b9432b66b05c4d77972",
+    "extraction": "formal/spec/requirements.md",
+    "extraction_sha256": "40ec70d816e51fa1a1e2c875da4f187b58ed8908159eb6e0ab94ae5b7bfc1664",
+    "design": "formal/design.json",
+    "rules_sha256": ""
+  },
+  "features": [
+    {
+      "id": "F01",
+      "class": "Mandatory",
+      "text": "Send handshake in clock domain A",
+      "source": "L15",
+      "requirements": [
+        "REQ-001",
+        "REQ-002"
+      ]
+    },
+    {
+      "id": "F02",
+      "class": "Mandatory",
+      "text": "Receive and valid pulse in clock domain B",
+      "source": "L16",
+      "requirements": [
+        "REQ-003",
+        "REQ-004"
+      ]
+    },
+    {
+      "id": "F03",
+      "class": "Mandatory",
+      "text": "End-to-end transfer latency across the clock domains",
+      "source": "L17",
+      "requirements": [
+        "REQ-005",
+        "REQ-006"
+      ]
+    }
+  ],
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "title": "Domain A reset clears busy",
+      "feature": "F01",
+      "category": "reset",
+      "text": "While rst_a_n is low, o_busy shall be 0.",
+      "source": "L37",
+      "evidence": "While `rst_a_n` is low, `o_busy` shall be 0.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "reset_value",
+      "notes": ""
+    },
+    {
+      "id": "REQ-002",
+      "title": "An accepted send sets busy",
+      "feature": "F01",
+      "category": "handshake",
+      "text": "When i_send is 1 and o_busy is 0, o_busy shall be 1 on the next rising edge of clk_a.",
+      "source": "L39",
+      "evidence": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "next",
+      "notes": ""
+    },
+    {
+      "id": "REQ-003",
+      "title": "Domain B synchronous reset clears valid",
+      "feature": "F02",
+      "category": "reset",
+      "text": "When rst_b is 1 on a rising edge of clk_b, o_valid shall be 0 after that edge.",
+      "source": "L43",
+      "evidence": "When `rst_b` is 1 on a rising edge of `clk_b`, `o_valid` shall be 0 after that edge.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "reset_value",
+      "notes": ""
+    },
+    {
+      "id": "REQ-004",
+      "title": "Valid is a one-cycle pulse",
+      "feature": "F02",
+      "category": "protocol",
+      "text": "When o_valid is 1, o_valid shall be 0 on the next rising edge of clk_b.",
+      "source": "L45",
+      "evidence": "When `o_valid` is 1, `o_valid` shall be 0 on the next rising edge of `clk_b`.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "next",
+      "notes": ""
+    },
+    {
+      "id": "REQ-005",
+      "title": "Send to valid latency across domains",
+      "feature": "F03",
+      "category": "latency",
+      "text": "After a send is accepted in domain A, o_valid shall be 1 within 3 to 5 rising edges of clk_b.",
+      "source": "L49",
+      "evidence": "After a send is accepted in domain A, `o_valid` shall be 1 within 3 to 5 rising edges of `clk_b`.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "response",
+      "notes": "\"Accepted\" is defined by section 4.1 (i_send 1 while o_busy 0); edges are counted after the accepting clk_a edge."
+    },
+    {
+      "id": "REQ-006",
+      "title": "A completed transfer is reachable",
+      "feature": "F03",
+      "category": "reachability",
+      "text": "A transfer that completes with o_valid 1 shall be reachable after reset.",
+      "source": "L55",
+      "evidence": "A transfer that completes with `o_valid` 1 shall be reachable after reset.",
+      "clarity": "clear",
+      "question": "",
+      "owner": "spec_agent",
+      "blocking": false,
+      "proposed": "cover",
+      "notes": ""
+    }
+  ],
+  "stats": {
+    "features": 3,
+    "requirements": 6,
+    "clear": 6,
+    "unclear": 0,
+    "blocking": 0,
+    "errors": 0,
+    "warnings": 0,
+    "ready": true
+  },
+  "errors": [],
+  "warnings": [],
+  "spec_sva": []
+}

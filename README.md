@@ -1,259 +1,389 @@
 # Formal SVA Skill (`formal-sva`)
 
-`formal-sva` is a skill for turning a Hardware Description Specification into traceable SystemVerilog Assertions (SVA), running formal checks, reviewing quality, and keeping a regression baseline.
+`formal-sva` turns a Hardware Description Specification into traceable
+SystemVerilog Assertions (SVA) that check the design's main functions, runs
+formal verification, and reports what the specification does not settle.
 
-It is **spec-traceable**: requirements come from the specification, the skill can infer and generate SVA from features/requirements (and can also import SVA present in the spec), and results are reported with evidence.
+It analyzes every point of the specification (features, requirements, the
+spec's own assertions and coverage points) and produces **two reports for human
+review**:
+
+1. **Formalizability report** (`formal/reports/formalizability.md`): which spec
+   points can become SVA, which only partly, and which cannot. Each point gets
+   its reason, the missing information, who must supply it (spec, RTL or
+   engineer) and a recommendation.
+2. **SVA catalog** (`formal/reports/sva_catalog.md`): every SVA, grouped by
+   verification target, with its native SystemVerilog, the spec point, the
+   verbatim evidence, the spec models it uses and its result.
+
+A human reviews both reports and approves the SVA before the formal run counts.
 
 ## What it does
 
-- Extracts reviewable requirements from a Hardware Description Specification (variable formats supported, e.g. Markdown/spec docs).
-- Infers and generates SVA/properties from features and requirements; can also import/assertions found in the specification when present.
-- Builds a formal contract (`formal_contract.json`) that maps requirements to properties.
-- Supports internal design state in contracts/checks when needed (not limited to top-level ports), so main functions/features can be formalized.
-- Requires human review/approval of generated SVA/properties before formal run/signoff.
-- Renders standard SVA + backend harness files.
-- Runs formal checks with **Q3AFORMAL** (default), with **SymbiYosys**, **Yosys** SAT, or a configured command backend as alternatives.
-- Produces review, questions, SVA catalog, reports, and waveform evidence (VCD+GTKW+signals) for properties.
-- Compares results against a committed regression baseline.
+- Analyzes the specification point by point. The analysis
+  (`formal/spec/spec_analysis.json`) is the only LLM-authored file; everything
+  else is deterministic, standard-library Python.
+- Checks the main functions (counters, FIFOs, FSMs, handshakes, data paths), not
+  just reset values. Properties sit on **verification targets**: the top level
+  or the sub-module whose ports expose the behaviour, so CSR configuration
+  fields become free inputs.
+- Uses **spec models** (auxiliary registers) for state the ports do not show,
+  such as the committed PERIOD, a reference FIFO or cycles since the last tick.
+- Requires verbatim evidence for every point, and refuses an analysis that
+  leaves an ID-defined spec point unaccounted for.
+- Never guesses. Ambiguous, incomplete or conflicting behaviour is reported to
+  its owner (spec author or spec skill, RTL designer or RTL skill, verification
+  engineer) in `formal/reports/handoff.md`.
+- Supports any number of clock and reset domains, with structural CDC analysis.
+- Runs formal checks with **Q3AFORMAL** (default), **SymbiYosys**, **Yosys** SAT
+  or a configured commercial command backend.
+- Blocks signoff on vacuous passes, unactivated assertions and features that are
+  not demonstrated.
+- Produces waveform evidence (VCD + GTKW + signal summary) and keeps a regression
+  baseline.
 
 ## Prerequisites
 
-- Python 3 (skill scripts).
-- For live formal runs:
-  - `q3aformal-sourcecheck` for Q3AFORMAL backend (default).
-  - `sby` (+ Yosys/solver) for SymbiYosys backend.
-  - `yosys` for Yosys backend.
-- Optional: `iverilog`/`vvp` for replay, `fst2vcd` for FST trace conversion.
-- Commercial backends (e.g. VC Formal) require a licensed environment and backend configuration in `formal/tools.json`.
+- Python 3.9+ (standard library only).
+- Yosys, for RTL elaboration, interface and domain analysis.
+- A formal backend:
+  - Q3AFORMAL (`q3aformal-sourcecheck` or `q3aformal`), the default. If it is
+    not on `PATH`, set `Q3AFORMAL_HOME` or `backends.q3aformal.search_paths` in
+    `formal/tools.json`;
+  - SymbiYosys (`sby`, with Yosys and a solver);
+  - Yosys (`sat`, single clock only);
+  - a commercial tool through a `command` backend in `formal/tools.json`
+    (needs a licensed environment).
+- Optional: `iverilog`/`vvp` for counterexample replay, `fst2vcd` for FST traces.
+
+If the selected backend is unavailable, the CLI exits with code **3**
+(`BACKEND_UNAVAILABLE`) and writes the options to
+`formal/reports/backend_decision.json`: install Q3AFORMAL, switch to SymbiYosys
+or Yosys, or configure a commercial tool. The skill asks the user; it never
+installs or switches on its own.
 
 ## Quick start
 
-Run commands from the skill directory, or call scripts by path. `--design` points to the target project's `formal/design.json`.
-
-Default formal backend is **Q3AFORMAL** (example/reference backend). You can also use SymbiYosys, Yosys, or a configured command backend.
-
 ```bash
-# 1) Create formal/design.json scaffold
-python3 scripts/fv.py init \
-  --project /path/to/project \
-  --top <top_module> \
-  --spec /path/to/hardware-description-spec \
-  --rtl src/rtl/filelist.f
+# 1) Check the toolchain (exit 3 = backend unavailable: choose an option)
+python3 scripts/fv.py doctor
 
-# 2) Extract requirements from spec
-python3 scripts/fv.py extract --design /path/to/project/formal/design.json
+# 2) Scaffold: design.json, clocks/resets, the spec-point inventory and the RTL module list.
+#    Without --project the project (and every generated output) is the current directory;
+#    --out-dir sends generated outputs elsewhere.
+python3 scripts/fv.py init --top <top_module> \
+  --spec /path/to/spec.md --rtl /path/to/rtl/filelist.f [--project DIR] [--out-dir DIR]
 
-# 3) Build bundle for contract writing
-python3 scripts/fv.py prepare --design /path/to/project/formal/design.json
+# 3) LLM step: fill formal/spec/spec_analysis.json following prompts/analyze.md
 
-# 4) Write/review formal/schemas/formal_contract.json (and human-readable contract.md), then validate
-python3 scripts/fv.py validate --design /path/to/project/formal/design.json
+# 4) Validate, build one formal target per module, write the two reports
+python3 scripts/fv.py analyze --design formal/design.json
 
-# 5) Render and generate SVA catalog for human review (no results needed yet)
-python3 scripts/fv.py render  --design /path/to/project/formal/design.json
-python3 scripts/fv.py catalog --design /path/to/project/formal/design.json
+# 5) Optional pre-review formal run (results shown in both reports, never signoff)
+python3 scripts/fv.py analyze --design formal/design.json --run [--backend symbiyosys]
 
-# 6) COMPULSORY HUMAN GATE: review SVA/properties, then approve
-python3 scripts/fv.py approve-sva \
-  --design /path/to/project/formal/design.json \
-  --reviewer "<human-name>" \
-  --note "Reviewed generated SVA/properties"
+# 6) Human gate (the reviewer, never the agent): review both reports, then approve
+python3 scripts/fv.py approve-sva --design formal/design.json --reviewer "<name>"
 
-# 7) Run formal, review, regress (default backend: q3aformal)
-python3 scripts/fv.py run     --design /path/to/project/formal/design.json --backend q3aformal --jobs 4
-python3 scripts/fv.py review  --design /path/to/project/formal/design.json
-python3 scripts/fv.py regress --design /path/to/project/formal/design.json
-
-# One-command ordered flow (after contract is ready and SVA approved)
-python3 scripts/fv.py all --design /path/to/project/formal/design.json --backend q3aformal --jobs 4
+# 7) Ordered formal run of every target (default backend: q3aformal)
+python3 scripts/fv.py all --design formal/design.json --jobs 4
 ```
 
-## Workflow / Flow
+Or simply ask the agent:
 
-The normal flow is:
+> Use `formal-sva` to generate SVA and verify `TOP_DESIGN` with the spec in `/path/to/spec/`.
 
-1. **Init** (`init`)
-   - Creates `formal/design.json` and standard formal directories.
-   - Infers clock/reset when possible; confirm them.
+## Workflow
 
-2. **Extract** (`extract`)
-   - Reads spec and produces reviewable extraction artifacts:
-     - `formal/spec/requirements.md` (human-reviewable)
-     - `formal/spec/requirements.json` (machine-readable)
-     - `formal/spec/spec_sva.*` and `spec_sva_requirements.md` when spec contains SVA
-   - Spec-authored SVA, when present, can be imported as `REQ-SVA-*` requirements and preserved by intent/role.
+| # | Step | Command / artifact | Who |
+|---|---|---|---|
+| 1 | Check the toolchain | `fv.py doctor [--backend B]` | agent; the user decides on exit 3 |
+| 2 | Scaffold | `fv.py init ...` | agent; confirm clocks/resets, add cell models for black boxes |
+| 3 | Analyze the spec | `formal/spec/spec_analysis.json` per [prompts/analyze.md](prompts/analyze.md) | LLM |
+| 4 | Build and validate | `fv.py analyze --design D` | agent; fix every error |
+| 5 | Pre-review run | `fv.py analyze --design D --run` | agent; triage each FAIL |
+| 6 | Review and approve | both reports, then `fv.py approve-sva` | **human** |
+| 7 | Ordered run | `fv.py all --design D` | agent |
+| 8 | Report | per feature: verdicts, findings by owner, results | agent |
 
-3. **Prepare** (`prepare`)
-   - Builds design/interface bundle used for contract writing:
-     - `formal/schemas/input_bundle.json`
-     - `formal/schemas/design_interface.json`
+`D` is `<project>/formal/design.json`.
 
-4. **Contract** (human/LLM writes, then `validate`)
-   - `formal/schemas/formal_contract.json` maps requirements to properties.
-   - Every requirement needs a disposition: `formalized`, `partially_formalized`, `not_formalizable`, `assumption`, or `out_of_scope`.
-   - Spec SVA requirements must map to properties with matching role and `spec_sva_id`.
-   - Only explicit human-approved `formal/spec/spec_sva_waivers.json` can waive a compulsory spec SVA.
+### 2. Scaffold (`init`)
 
-5. **Render** (`render`)
-   - Generates SVA/harness files under `formal/src/generated/`.
-   - Produces `fv_manifest.json` describing rendered properties, clocks/resets/domains.
+- Writes `formal/design.json` and `formal/tools.json` (default backend
+  `q3aformal`).
+- Elaborates the RTL and infers every clock and reset, including resets driven
+  through reset synchronizers. Writes `formal/schemas/domains.json` and
+  `formal/reports/cdc.md`.
+- Writes the spec-point inventory `formal/spec/spec_points.md` (ID-defined
+  points, normative sentences, invariants), the RTL module list
+  `formal/spec/rtl_modules.json` (target candidates and their ports) and a
+  scaffold `formal/spec/spec_analysis.json`.
+- Outputs go to the project directory (default: the current directory), or to
+  `--out-dir` when given (recorded as `output_dir` in `design.json`).
 
-6. **SVA/properties human approval** (`catalog`, `approve-sva`) — **compulsory gate**
-   - Review generated SVA/properties in `formal/reports/sva_catalog.md` (results not required) and/or `formal/src/generated/*.sv`.
-   - Record approval in `formal/spec/sva_approval.json` with `fv.py approve-sva --design ... --reviewer ...`.
-   - Approval binds to contract+generated SVA digest; stale approvals are rejected before run/signoff.
+### 3. Analyze the spec (LLM)
 
-7. **Run** (`run`)
-   - Runs properties through selected backend.
-   - Produces `formal/results/formal_results.json`, logs, report, JUnit.
+For each spec point the analysis records:
 
-8. **Review / Questions / Waveforms / Catalog** (`review`, `questions`, `waveforms`, `catalog`)
-   - `review`: checks SVA quality/vacuity/constraint issues.
-   - `questions`: reports blocking clarification items.
-   - `waveforms`: writes `.vcd/.gtkw/.signals.json` per property; real traces are verification evidence, synthetic traces are illustrative/`NO_TRACE_AVAILABLE`.
-   - `catalog`: writes `sva_catalog.md/json` describing every SVA, purpose, checks, status, and evidence.
+- `verdict`: `formalizable`, `partially_formalizable` or `not_formalizable`;
+- `reason_class` and `reason`: for example `ambiguous`, `missing_information`,
+  `needs_model`, `structural`, `liveness_unbounded`, `cdc_metastability`;
+- `missing[]`: the information needed, who supplies it (`spec`, `rtl`,
+  `engineer`) and a recommendation;
+- `properties[]`: the SVA, on a named target;
+- `covered_by[]`: properties of other items that already check this point;
+- `findings[]`: what a failing property revealed, and its owner.
 
-9. **Regress** (`regress`)
-   - Compares current results to `formal/regression/baseline.json`.
-   - `--update` records a new baseline; strict gate prevents updating from bad/review-blocked states.
+"Not visible at the top-level ports" is not a valid reason. The analysis must
+pick the sub-module where the behaviour is visible, or add a spec model.
+
+### 4. Build and validate (`analyze`)
+
+- Checks the inventory (every ID-defined point is accounted for), the evidence
+  quotes against the cited spec lines, verdict/reason consistency and property
+  targets.
+- Refuses a target that instantiates modules with no RTL (black boxes).
+- Builds one engine project per target under `formal/targets/<id>/formal/`
+  (requirements, contract, rendered SVA) and validates each contract.
+- Writes `formalizability.{md,json}` and `sva_catalog.{md,json}`.
+
+### 5. Pre-review run (`analyze --run`)
+
+Runs every target and shows the results in both reports. These results are a
+preview and are never signoff-ready. For each FAIL, read the counterexample in
+`formal/targets/<id>/formal/reports/`:
+
+- if the property misstates the spec, fix the property;
+- if the RTL or the spec is at fault, keep the property and record a finding
+  for its owner.
+
+Never weaken a property to make it pass.
+
+### 6. Human approval (`approve-sva`)
+
+The reviewer reads both reports and runs `approve-sva`. The approval is bound to
+a digest of every target's contract and rendered SVA, so any change makes it
+stale.
+
+- From a terminal, the command shows the targets and the digest and asks for
+  its first 12 characters (it prompts through `/dev/tty` when stdin is not a
+  terminal).
+- Non-interactively, pass `--confirm <first 12 chars of the digest>`.
+- With no terminal and no `--confirm`, it approves nothing; it prints the
+  digest and the exact command to re-run after review.
+- `--print-digest` prints the current digest and exits.
+
+### 7. Ordered run (`all`)
+
+Rebuilds every target, refuses a stale or missing approval, runs each target
+with review, and refreshes both reports with the final results. Per-target
+results and reports are under `formal/targets/<id>/formal/`.
 
 ## Key concepts
 
-### SVA generation and spec SVA import
-The skill can infer and generate SVA/properties from features and requirements in the Hardware Description Specification. If the specification already contains SVA/assertions, extraction can import them as `REQ-SVA-*` requirements and preserve their intent/role by mapping them to properties with `spec_sva_id`. Do not silently drop, weaken, or convert imported assert/assume/cover semantics.
+### Verification targets and spec models
 
-### Generated SVA/properties approval is compulsory
-Before formal run/signoff, a human must review generated SVA/properties and record `formal/spec/sva_approval.json`. Review the human-readable `formal/reports/formal_contract.md` and `formal/reports/sva_catalog.md` (catalog can be generated without results). Generated checker source is optional for review. Approval binds to the contract+generated SVA digest; stale approvals are rejected.
+A target is a module (top or sub-module) with its own parameters, clock, reset,
+depth and models. Main functions usually live in sub-modules configured by CSR
+fields; on a sub-module target those fields are free inputs, so the proof covers
+every configuration. Use the top level for reset values and integration.
+
+A spec model is an auxiliary register defined by `next`, `reset_value` and
+`width`. It encodes the **spec's** rule, never a copy of the RTL. Assertions
+then compare the DUT ports with the model, for example `o_data == m_q0` when
+valid.
+
+### Feature coverage and vacuity
+
+- Every conditional assertion gets an automatic activation cover (`ACT-*`).
+  A pass whose trigger is never reached is `VACUOUS_PASS` and blocks.
+- A Mandatory feature is `DEMONSTRATED` only when its clear requirements are
+  asserted, its assertions are activated and a witness cover shows it happening.
+  A feature that is not demonstrated blocks signoff unless a human-approved
+  exception exists.
+- Contract gaps are reported: `FEATURE_NOT_CHECKED`, `FEATURE_NO_COVER`,
+  `CLEAR_REQUIREMENT_EXCLUDED`, `DOMAIN_NOT_CHECKED`, `CDC_CROSSING_UNCHECKED`.
+
+### Ambiguity handoff
+
+`fv.py handoff` writes `formal/reports/handoff.{md,json}`: every open question,
+missing piece of information, finding, unchecked domain and unsafe crossing,
+routed to the spec, RTL or verification owner. The JSON is meant for an
+orchestrating agent that dispatches items to a spec or RTL generation skill.
+
+### Multi-clock / multi-reset designs
+
+- Clocks, resets and crossings are found structurally. Crossing classes:
+  `two_flop_sync`, `multi_bit_sync`, `handshake_data`, `logic_before_sync`,
+  `unsynchronized`, `async_reset_crossing`.
+- Every property names its domain when there is more than one clock. A
+  cross-domain handshake is a `response` with `response_domain`. A divided
+  synchronous clock uses `source` + `divide_by`; other clocks are asynchronous.
+- Each reset is held for its own cycles; spec-stated reset ordering uses
+  `release_after`.
+- Clocks are independent: SymbiYosys `multiclock on`, the Q3AFORMAL event-mask
+  profile. Yosys `sat` refuses multi-clock designs.
+- Metastability/MTBF and reset-ordering (RDC) proofs are out of scope; they are
+  reported, not claimed.
 
 ### Signoff semantics
-- `signoff_ready`: execution/bounded verification gates passed (no unresolved mandatory obligations, no blocking review/regression, no failing assumptions).
-- `strict_signoff_ready` / `formal_closure_ready`: stricter closure gate. Requires full proof closure for formalized requirements, or explicit scoped approved exceptions in `formal/signoff_exceptions.json`. Bounded `BMC_PASS` alone is not formal closure.
 
-### Multi-clock/reset domains
-Contracts can declare:
+- `signoff_ready`: no failing or vacuous property, every Mandatory feature
+  demonstrated, every domain checked, no blocking review or regression issue,
+  and a current human approval.
+- `strict_signoff_ready` / `formal_closure_ready`: also requires full proofs
+  (`PROVEN`) for formalized requirements, or approved exceptions in
+  `formal/signoff_exceptions.json`. `BMC_PASS` alone is not closure.
 
-- `design.clock/reset` as defaults.
-- `design.clocks[]` / `design.resets[]` for named domains.
-- Per-property `clock`, `reset`, or `domain`.
+### Human gates
 
-Render/run bind each property to its declared domain. CDC/metastability/MTBF/analog timing are out of scope unless explicitly modeled.
+| Gate | Who | How |
+|---|---|---|
+| Backend choice when the default is unavailable | user | answer the exit-3 options |
+| Clarification answers | engineer or spec/RTL skill | fix the spec (preferred), or `formal/spec/answers.json` with `answered_by` and `question_sha256` |
+| SVA approval | human reviewer | `fv.py approve-sva` |
+| Signoff exceptions, spec-SVA waivers | human | `formal/signoff_exceptions.json`, `formal/spec/spec_sva_waivers.json` |
+
+The agent never runs `approve-sva` (except `--print-digest`) and never writes
+these decision files. To enforce this, install the PreToolUse hook:
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "python3 <skill-dir>/hooks/guard_human_gates.py"}]}]}}
+```
 
 ### Waveform evidence
-For each property, the skill emits:
 
-- `formal/reports/waveforms/<PROP>.vcd`
-- `formal/reports/waveforms/<PROP>.signals.json`
-- `formal/reports/waveforms/<PROP>.gtkw` (GTKWave save, best-effort preselected signals)
-- `formal/reports/waveforms/<PROP>.signals.json` (signals of interest + CEX summary)
-- `formal/reports/waveforms/index.json`
-
-Real backend traces are used when available. If no real trace is available, the skill still emits a labeled synthetic VCD/GTKW/signals for debug convenience, but marks it `illustrative` / `NO_TRACE_AVAILABLE` (not verification trace evidence).
+For each property the skill writes, under the target's `formal/reports/waveforms/`:
+`<PROP>.vcd`, `<PROP>.gtkw` (GTKWave save with preselected signals),
+`<PROP>.signals.json` (signals of interest and counterexample summary) and
+`index.json`. Real backend traces are used when available. Otherwise a labelled
+synthetic trace is written (`SYNTHETIC` / `NO_TRACE_AVAILABLE`); it is not
+evidence.
 
 ## Project artifacts (target project)
 
-A typical target project gets:
-
 ```text
 <project>/
-  <hds>/                            # Hardware Description Specification (format may vary)
-    <spec files>
+  <spec>, <rtl>                         inputs (read-only, hashed for provenance)
   formal/
-    design.json                     # manifest: paths, top, clock/reset, backend, depth
-    tools.json                      # backend/tool config (default: q3aformal)
-    rules/                          # generated project rules
+    design.json, tools.json             configuration (commit)
     spec/
-      requirements.md               # human-reviewable extraction
-      requirements.json             # machine-readable extraction
-      spec_sva.json/.md             # SVA found in spec (if any)
-      spec_sva_import.json          # contract import candidates
-      spec_sva_requirements.md      # imported REQ-SVA requirements (if any)
-      spec_sva_waivers.json         # human-approved SVA waivers (only when needed)
-      extraction_approval.json      # legacy extraction approval (optional)
-      sva_approval.json             # compulsory generated SVA/properties approval
-    schemas/
-      input_bundle.json             # prepare output
-      design_interface.json         # prepare output
-      formal_contract.json          # requirement->property contract (source of truth)
-    src/generated/                  # rendered SVA/harness/manifest (optional for human review)
-    build/                          # backend build artifacts
-    results/
-      formal_results.json
+      spec_analysis.json                LLM analysis: verdicts, reasons, missing info, targets, SVA (commit)
+      spec_points.md                    generated spec-point inventory
+      rtl_modules.json                  generated target candidates and ports
+      sva_approval.json                 human approval of the SVA (commit)
+    schemas/domains.json                clocks, resets, signal domains, crossings
     reports/
-      report.md / report.json
-      junit.xml
-      formal_contract.md            # human-readable contract review
-      sva_catalog.md / .json
-      sva_review.md / .json
-      questions.md / .json
-      waveforms/                    # PRP-XXX.vcd + PRP-XXX.gtkw + PRP-XXX.signals.json
-    regression/
-      baseline.json
-    state/
-      pipeline.json
+      formalizability.md / .json        report 1: what can / cannot become SVA, and why
+      sva_catalog.md / .json            report 2: every SVA with its spec trace and result
+      handoff.md / .json                items for the spec, RTL and verification owners
+      cdc.md / .json                    clock/reset domains and crossings
+      backend_decision.json             written when the backend is unavailable
+    targets/<id>/formal/                generated engine project per target (regenerated)
+      design.json, spec/requirements.md, schemas/formal_contract.json
+      src/generated/                    rendered SVA and harness
+      results/, reports/                results, report, waveforms, review, regression
+    rules/ build/ state/                regenerated; do not edit or commit
 ```
+
+With `--out-dir`, generated files (reports, targets, inventory, schemas, build,
+state) go under that directory instead of the project. The authored files,
+`design.json`, `tools.json`, `spec_analysis.json` and `sva_approval.json`, stay
+in the project's `formal/`.
 
 ## Skill file structure
 
 ```text
 skills/formal-sva/
-  README.md                         # This file
-  SKILL.md                          # Skill behavior/instructions for agents
+  README.md                             this file
+  SKILL.md                              agent instructions
   scripts/
-    fv.py                           # CLI entry point
-    fv_pipeline.py                  # Ordered pipeline + extraction approval gate
-    fv_extract.py                   # Spec extraction + spec SVA merge
-    fv_contract.py                  # Contract validation
-    fv_render.py                    # SVA/harness rendering
-    fv_run.py                       # Backend execution + result aggregation
-    fv_q3aformal.py                 # Q3AFORMAL backend adapter
-    fv_sby.py / fv_yosys.py         # Backend adapters
-    fv_waveform.py                  # VCD+GTKW evidence generation
-    fv_review.py / fv_regress.py    # Review and regression
-    fv_*.py                         # Supporting utilities
+    fv.py                               CLI entry point
+    fv_analysis.py                      spec analysis: inventory, validation, targets, the two reports
+    fv_bundle.py / fv_domains.py        init/prepare, clock/reset/CDC structural analysis
+    fv_coverage.py                      activation, feature and domain coverage, contract gaps
+    fv_handoff.py                       ambiguity/gap routing to spec, RTL and verification owners
+    fv_pipeline.py                      ordered pipeline and approval gates
+    fv_contract.py / fv_render.py       contract validation, SVA/harness rendering
+    fv_run.py                           backend execution and result aggregation
+    fv_q3aformal.py                     Q3AFORMAL adapter (default)
+    fv_sby.py / fv_yosys.py             SymbiYosys and Yosys adapters
+    fv_tools.py                         backend selection and the exit-3 decision
+    fv_waveform.py                      VCD + GTKW evidence
+    fv_review.py / fv_regress.py        review and regression
+    fv_extract.py                       legacy requirement extraction
+    fv_*.py                             supporting utilities
   prompts/
-    extract.md                      # Extraction prompt guidance
-    contract.md                     # Contract-writing prompt guidance
-  rules/                            # Rule templates copied into target projects
-  schemas/
-    formal_contract.schema.json     # Contract schema
-  templates/                        # Contract/pattern templates
+    analyze.md                          spec-analysis prompt (default flow)
+    contract.md, extract.md             legacy flow prompts
+  hooks/guard_human_gates.py            PreToolUse hook for the human gates
+  rules/                                rule templates copied into projects
+  schemas/formal_contract.schema.json   contract schema
+  templates/                            contract and pattern templates
   examples/
-    counter/                        # Small single-clock example
-    dual_clock/                     # Multi-clock domain fixture
-  tests/                            # Unit/integration/live qualification tests
-  docs/                             # Validation/report/integration notes
+    counter/                            single-clock example
+    dual_clock/                         multi-clock fixture
+    cdc_handshake/                      two-domain handshake with reset ordering
+  tests/                                unit, integration and live-backend tests
+  docs/                                 reference, validation, reports, Q3TUI integration
 ```
 
 ## Useful commands
 
 ```bash
-# Check toolchain/backends
-python3 scripts/fv.py doctor
+# Toolchain / a specific backend
+python3 scripts/fv.py doctor [--backend symbiyosys]
 
-# Validate contract only
-python3 scripts/fv.py validate --design /path/to/project/formal/design.json
+# Validate and report only, without building targets
+python3 scripts/fv.py analyze --design formal/design.json --no-build
 
-# Run with a specific backend
-python3 scripts/fv.py run --design ... --backend q3aformal --jobs 1
-python3 scripts/fv.py run --design ... --backend symbiyosys --jobs 2
-python3 scripts/fv.py run --design ... --backend yosys --jobs 1
+# Pre-review run with a specific backend
+python3 scripts/fv.py analyze --design formal/design.json --run --backend q3aformal --jobs 2
 
-# Generate waveform evidence from existing results
-python3 scripts/fv.py waveforms --design /path/to/project/formal/design.json
+# Ambiguity/gap handoff for the spec and RTL owners
+python3 scripts/fv.py handoff --design formal/design.json
 
-# Generate human-readable SVA catalog (review before approval)
-python3 scripts/fv.py catalog --design /path/to/project/formal/design.json
+# Current approval digest (safe for agents)
+python3 scripts/fv.py approve-sva --design formal/design.json --print-digest
 
-# Approve generated SVA/properties after human review
-python3 scripts/fv.py approve-sva --design /path/to/project/formal/design.json --reviewer "<human-name>"
+# Non-interactive approval (human reviewer only)
+python3 scripts/fv.py approve-sva --design formal/design.json --reviewer "<name>" --confirm <digest12>
 
-# See pipeline state
-python3 scripts/fv.py status --design /path/to/project/formal/design.json
+# Ordered run with a specific backend
+python3 scripts/fv.py all --design formal/design.json --backend symbiyosys --jobs 4
+
+# Pipeline state
+python3 scripts/fv.py status --design formal/design.json
 ```
+
+Full command, file-format and status tables are in
+[docs/reference.md](docs/reference.md).
+
+## Legacy flow
+
+The earlier flow (extract `requirements.md`, hand-write a contract, then
+`validate`/`render`/`run`) is still available with
+`init --legacy-extraction`, but it is not the default. Its commands (`extract`,
+`prepare`, `validate`, `render`, `run`, `review`, `catalog`, `regress`) work
+on a single contract at `formal/schemas/formal_contract.json`.
 
 ## Caveats / limits
 
-- **Bounded vs proven**: `BMC_PASS` is bounded; only `PROVEN` is an inductive proof. `NOT_REACHED_WITHIN_BOUND` is not unreachability proof.
-- **CDC/cross-domain**: domain binding is supported, but metastability/MTBF/analog CDC effects are out of scope unless explicitly modeled.
-- **Commercial backends**: command adapters can be configured, but live qualification requires a licensed environment. Report live qualification separately from mocked/conformance tests.
-- **Spec SVA waivers**: use only with human approval; waivers are explicit exceptions, not normal flow.
+- **Bounded vs proven**: `BMC_PASS` is bounded; only `PROVEN` is a proof.
+  `NOT_REACHED_WITHIN_BOUND` does not prove a cover unreachable.
+- **Pre-review results** are a preview. A point counts as verified only after
+  approval and the ordered run.
+- **Q3AFORMAL**: it cannot constrain the first cycle, so reset-dependent checks
+  are often bounded; some SystemVerilog constructs are rejected
+  (`UNSUPPORTED_CONSTRUCT`), in which case the skill asks before switching
+  backend. Details are in [docs/validation.md](docs/validation.md).
+- **Configuration**: only the parameters chosen per target are checked;
+  top-level parameters must be integers.
+- **CDC**: crossings are classified structurally; metastability, MTBF and RDC
+  ordering are not proven.
+- **Unbounded liveness** cannot be formalized in the portable subset.
+- **Commercial backends**: live qualification needs a licensed environment and is
+  reported separately from mocked tests.

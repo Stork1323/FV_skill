@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sys
 from pathlib import Path
 from typing import Any
@@ -57,12 +58,30 @@ from fv_common import (  # noqa: E402
 def _cmd_init(args: argparse.Namespace) -> int:
     from fv_bundle import init_design
 
-    path = init_design(Path(args.project), args.top, args.clock, args.reset,
+    # No project/output directory given: everything goes to the current directory.
+    project = Path(args.project).expanduser() if args.project else Path.cwd()
+    path = init_design(project, args.top, args.clock, args.reset,
                        args.force, spec=args.spec, rtl=args.rtl,
-                       sources=args.source or None)
+                       sources=args.source or None,
+                       legacy_extraction=args.legacy_extraction,
+                       output_dir=args.out_dir)
+    if not args.project:
+        print(f"project directory: {project} (current directory; pass --project to change)")
+    manifest = load_manifest(path)
+    if not args.legacy_extraction:
+        from fv_analysis import analysis_path, scaffold
+        if not analysis_path(manifest).is_file() or args.force:
+            try:
+                apath = scaffold(manifest, force=args.force)
+                print(f"spec analysis scaffold: {apath}")
+                print("  spec points and RTL module candidates: formal/spec/spec_points.md")
+            except FvError as exc:
+                print(f"warning: could not scaffold the spec analysis: {exc}")
+        print("next: fill formal/spec/spec_analysis.json using prompts/analyze.md, then run")
+        print(f"  python3 scripts/fv.py analyze --design {path}")
+        return 0
     if args.no_prepare:
         return 0
-    manifest = load_manifest(path)
     extraction_path = Path(manifest["_paths"]["extraction"])
     extraction = read_json(extraction_path) if extraction_path.is_file() else {}
     if not extraction.get("requirements"):
@@ -128,32 +147,138 @@ def _cmd_approve_extraction(args: argparse.Namespace) -> int:
     return 0
 
 
+def _confirm_digest(args: argparse.Namespace, digest: str, info: list[tuple[str, str]]) -> str | None:
+    """Ask the human reviewer to confirm the digest they reviewed.
+
+    Returns how it was confirmed ("flag" or "tty"), or None (message printed).
+    Order: --confirm; an interactive prompt on stdin or, when stdin is not a
+    terminal (IDE run buttons, pipes), on the controlling terminal /dev/tty;
+    otherwise print the digest and the exact command to finish the approval.
+    """
+    expected = digest[:12]
+    if args.confirm:
+        if args.confirm.strip() != expected:
+            print(f"error: --confirm {args.confirm.strip()!r} does not match the current digest "
+                  f"prefix {expected!r}; the SVA changed after review or the wrong digest was copied. "
+                  "Re-read the catalog, then confirm the current digest.", file=sys.stderr)
+            return None
+        return "flag"
+    prompt = "Type the first 12 characters of the digest to approve: "
+    lines = [f"{k:<12}: {v}" for k, v in info] + [f"{'digest':<12}: {digest}"]
+    if sys.stdin.isatty():
+        print("\n".join(lines))
+        try:
+            typed = input(prompt).strip()
+        except EOFError:
+            typed = ""
+        if typed != expected:
+            print("error: digest prefix does not match; not approved", file=sys.stderr)
+            return None
+        return "tty"
+    try:
+        with open("/dev/tty", "r+", encoding="utf-8") as tty:
+            tty.write("\n".join(lines) + "\n" + prompt)
+            tty.flush()
+            typed = tty.readline().strip()
+        if typed != expected:
+            print("error: digest prefix does not match; not approved", file=sys.stderr)
+            return None
+        return "tty"
+    except OSError:
+        pass
+    cmd = ["python3", str(Path(__file__).resolve()), "approve-sva", "--design", shlex.quote(str(args.design)),
+           "--reviewer", shlex.quote(str(args.reviewer)), "--confirm", expected]
+    if args.note:
+        cmd += ["--note", shlex.quote(str(args.note))]
+    print("\n".join(lines), file=sys.stderr)
+    print("No interactive terminal is available to type the digest. After reviewing the catalog, "
+          "confirm the digest above by re-running:", file=sys.stderr)
+    print("  " + " ".join(cmd), file=sys.stderr)
+    return None
+
+
+def _approve_analysis(args: argparse.Namespace, manifest: dict[str, Any]) -> int:
+    """Human approval of the project SVA catalog (all verification targets)."""
+    from fv_analysis import approve, project_digest
+    catalog_md = Path(manifest["_paths"]["reports"]) / "sva_catalog.md"
+    dig = project_digest(manifest)
+    if args.print_digest:
+        print(dig["digest"])
+        return 0
+    reviewer = str(args.reviewer or "").strip()
+    if not reviewer:
+        print("error: --reviewer is required", file=sys.stderr)
+        return 1
+    if any(m in reviewer.lower() for m in AGENT_REVIEWER_MARKERS):
+        print(f"error: reviewer {reviewer!r} looks like an AI agent; the SVA approval is a human gate",
+              file=sys.stderr)
+        return 1
+    if not catalog_md.is_file():
+        print("error: formal/reports/sva_catalog.md is missing; run `fv.py analyze` first", file=sys.stderr)
+        return 1
+    via = _confirm_digest(args, dig["digest"], [("SVA catalog", str(catalog_md)),
+                                                ("targets", ", ".join(dig["targets"]))])
+    if via is None:
+        return 1
+    out = approve(manifest, reviewer, via, str(args.note or ""))
+    if not args.quiet:
+        print(f"SVA catalog approved by {reviewer} for {len(dig['targets'])} target(s)")
+        print(f"  {out}")
+    return 0
+
+
+AGENT_REVIEWER_MARKERS = ("claude", "agent", "formal-sva", "formal_sva", "llm", "gpt", "bot", "assistant")
+
+
 def _cmd_approve_sva(args: argparse.Namespace) -> int:
-    """Compulsory human gate: record human acceptance of generated SVA/properties."""
+    """Compulsory human gate: record human acceptance of generated SVA/properties.
+
+    The approval binds the reviewer to the exact digest of the contract and the
+    rendered SVA.  The reviewer must see that digest: interactively by typing
+    its first 12 characters, or non-interactively with ``--confirm <digest12>``.
+    An AI agent must never run this command (see SKILL.md, "Human gates").
+    """
     from fv_pipeline import record, sva_digest
-    from fv_common import sha256_file
 
     manifest = load_manifest(args.design)
-    if not str(args.reviewer or "").strip():
-        print("error: --reviewer is required (human who reviewed generated SVA/properties)", file=sys.stderr)
-        return 1
-
-    # Ensure catalog exists for review convenience (no results required).
-    try:
-        from fv_catalog import write_catalog
-        write_catalog(manifest, results=None)
-    except Exception:
-        pass
-
-    dig = sva_digest(manifest)
+    from fv_analysis import is_analysis_project
+    if is_analysis_project(manifest):
+        return _approve_analysis(args, manifest)
     paths = {k: Path(v) for k, v in manifest["_paths"].items()}
     contract_path = paths["contract"]
     manifest_path = Path(paths["sva"]) / "generated" / "fv_manifest.json"
+    catalog_md = Path(paths["reports"]) / "sva_catalog.md"
+    dig = sva_digest(manifest)
+    if args.print_digest:
+        print(dig["digest"])
+        return 0
+
+    reviewer = str(args.reviewer or "").strip()
+    if not reviewer:
+        print("error: --reviewer is required (human who reviewed generated SVA/properties)", file=sys.stderr)
+        return 1
+    if any(m in reviewer.lower() for m in AGENT_REVIEWER_MARKERS):
+        print(f"error: reviewer {reviewer!r} looks like an AI agent; the SVA approval is a "
+              "human gate", file=sys.stderr)
+        return 1
+    # The reviewer must have been able to read the catalog for the current SVA.
+    if not catalog_md.is_file() or (manifest_path.is_file()
+                                    and catalog_md.stat().st_mtime < manifest_path.stat().st_mtime):
+        print("error: formal/reports/sva_catalog.md is missing or older than the rendered SVA; "
+              "run `fv.py catalog --design ...`, review it, then approve", file=sys.stderr)
+        return 1
+
+    via = _confirm_digest(args, dig["digest"], [("SVA catalog", str(catalog_md)),
+                                                ("contract", str(contract_path))])
+    if via is None:
+        return 1
+
     approval = {
-        "schema_version": "1.0",
+        "schema_version": "1.1",
         "approved": True,
-        "reviewer": str(args.reviewer).strip(),
+        "reviewer": reviewer,
         "reviewed_at": __import__("datetime").datetime.now(__import__("datetime").timezone.utc).isoformat(),
+        "approved_via": via,
         "sva_digest": dig["digest"],
         "contract_sha256": dig["contract_sha256"],
         "manifest_sha256": dig["manifest_sha256"],
@@ -172,7 +297,6 @@ def _cmd_approve_sva(args: argparse.Namespace) -> int:
         print(f"SVA/properties approved by {approval['reviewer']}")
         print(f"  {out}")
         print(f"  sva_digest: {approval['sva_digest']}")
-        print(f"  review: formal/reports/sva_catalog.md")
     return 0
 
 
@@ -408,6 +532,7 @@ def _cmd_regress(args: argparse.Namespace) -> int:
         args.timeout,
         args.jobs,
         quiet=args.quiet,
+        backend_override=getattr(args, "backend", None),
     )
     record(manifest, "regress",
            status="ok" if result.get("overall") in ("PASS", "WARN") else "failed",
@@ -495,6 +620,22 @@ def _cmd_all(args: argparse.Namespace) -> int:
     from fv_pipeline import run as run_pipeline
 
     manifest = load_manifest(args.design)
+    from fv_analysis import is_analysis_project
+    if is_analysis_project(manifest):
+        from fv_analysis import run_all_targets
+        from fv_tools import backend_name, ensure_runnable, load_tools
+        tools = load_tools(manifest)
+        ensure_runnable(manifest, tools, backend_name(manifest, tools, args.backend))
+        doc = run_all_targets(manifest, backend=args.backend, jobs=args.jobs, quiet=args.quiet)
+        for t in doc.get("targets") or []:
+            r = t.get("run") or {}
+            print(f"target {t['id']:<16} {r.get('overall', '-'):<5} {r.get('statuses') or t.get('errors') or ''}")
+        a = doc.get("artifacts") or {}
+        if a:
+            print(f"report: {a.get('formalizability_md')}")
+            print(f"report: {a.get('sva_catalog_md')}")
+        print(f"pipeline: {doc['overall']}")
+        return 0 if doc["overall"] == "PASS" else 1
     result = run_pipeline(
         manifest,
         contract=args.contract,
@@ -528,6 +669,65 @@ def _cmd_pipeline(args: argparse.Namespace) -> int:
     return _cmd_all(args)
 
 
+def _cmd_analyze(args: argparse.Namespace) -> int:
+    """Validate the spec analysis, build one engine project per target, write the reports."""
+    from fv_analysis import analyze, scaffold
+
+    manifest = load_manifest(args.design)
+    if args.scaffold:
+        path = scaffold(manifest, force=args.force)
+        print(f"wrote {path}")
+        print("  spec points and RTL module candidates: formal/spec/spec_points.md")
+        return 0
+    if args.run:
+        from fv_tools import ensure_runnable, load_tools, backend_name
+        tools = load_tools(manifest)
+        ensure_runnable(manifest, tools, backend_name(manifest, tools, args.backend))
+    doc = analyze(manifest, quiet=args.quiet, build=not args.no_build, run=args.run,
+                  backend=args.backend, jobs=args.jobs)
+    if args.json:
+        print(json.dumps(doc, indent=2, default=str))
+    else:
+        for e in doc["errors"]:
+            print(f"ERROR {e['code']} {e['where']}: {e['message']}")
+        if not args.quiet:
+            shown = [w for w in doc["warnings"] if w["code"] != "INVENTORY_NORMATIVE"]
+            for w in shown:
+                print(f"WARN  {w['code']} {w['where']}: {w['message']}")
+            n = sum(1 for w in doc["warnings"] if w["code"] == "INVENTORY_NORMATIVE")
+            if n:
+                print(f"WARN  {n} normative statement(s) are not cited by any item "
+                      "(listed in the formalizability report)")
+        for t in doc["targets"]:
+            state = "ERROR" if t.get("errors") else "ok"
+            run = t.get("run") or {}
+            extra = (f"  run={run.get('overall')} {run.get('statuses')}" if run else "")
+            print(f"target {t['id']:<16} {t.get('module', ''):<32} {t.get('properties', 0):>3} properties  {state}{extra}")
+            for e in t.get("errors") or []:
+                print(f"  {e}")
+        a = doc["artifacts"]
+        print(f"report: {a['formalizability_md']}")
+        print(f"report: {a['sva_catalog_md']}")
+    return 0 if doc["ok"] else 1
+
+
+def _cmd_handoff(args: argparse.Namespace) -> int:
+    """Rebuild the handoff report (questions, feature gaps, results needing an owner)."""
+    from fv_run import write_handoff
+
+    manifest = load_manifest(args.design)
+    results_path = Path(manifest["_paths"]["results"])
+    results = read_json(results_path) if results_path.is_file() else None
+    doc = write_handoff(manifest, results)
+    if results is not None:
+        write_json(results_path, results)
+    s = doc["summary"]
+    print(f"handoff: {doc['status']}  items={s['items']} blocking={s['blocking']} "
+          f"by_group={s['by_group']}")
+    print(f"  {doc['artifacts']['handoff_md']}")
+    return 0 if doc["status"] == "CLEAR" else 1
+
+
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from fv_tools import describe, load_tools, tools_path
 
@@ -544,7 +744,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     import shutil
     verilator = shutil.which("verilator")
     print(f"verilator   {verilator or 'not found (optional, lint only)'}")
-    print(f"sby         {shutil.which('sby') or 'not found (default backend needs it)'}")
+    print(f"sby         {shutil.which('sby') or 'not found (only needed for --backend symbiyosys)'}")
     if args.design:
         try:
             manifest = load_manifest(args.design)
@@ -558,6 +758,13 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
                 row = describe(manifest, tools, name)
                 state = "available" if row["available"] else "unavailable"
                 print(f"  backend   {name:<12} {state:<12} {row.get('description') or ''}")
+            from fv_tools import backend_decision, backend_name, format_decision
+            selected = backend_name(manifest, tools, getattr(args, "backend", None))
+            sel_row = describe(manifest, tools, selected)
+            print(f"selected    {selected} ({'available' if sel_row['available'] else 'UNAVAILABLE'})")
+            if not sel_row["available"]:
+                ok = False
+                print(format_decision(backend_decision(manifest, tools, selected)))
             from fv_pipeline import summary
 
             state = summary(manifest)
@@ -579,7 +786,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub = ap.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("init", help="create formal/design.json for a project")
-    p.add_argument("--project", required=True)
+    p.add_argument("--project", help="project directory for formal/design.json (default: current directory)")
+    p.add_argument("--out-dir", help="directory for generated outputs (default: the project directory)")
     p.add_argument("--top")
     p.add_argument("--clock")
     p.add_argument("--reset")
@@ -588,6 +796,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--source", action="append", default=[], help="extra RTL source")
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-prepare", action="store_true")
+    p.add_argument("--legacy-extraction", action="store_true",
+                   help="use the old requirements.md extraction flow instead of the spec analysis")
     p.add_argument("--out")
     p.set_defaults(func=_cmd_init)
 
@@ -610,7 +820,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = sub.add_parser("approve-sva", help="COMPULSORY human gate: record human acceptance of generated SVA/properties")
     p.add_argument("--design", required=True)
-    p.add_argument("--reviewer", required=True, help="Human reviewer name/id who reviewed generated SVA/properties")
+    p.add_argument("--reviewer", help="Human reviewer name/id who reviewed generated SVA/properties")
+    p.add_argument("--confirm", help="first 12 characters of the sva_digest the human reviewed (non-interactive)")
+    p.add_argument("--print-digest", action="store_true", help="print the current sva_digest and exit")
     p.add_argument("--note", default="", help="Optional review note")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=_cmd_approve_sva)
@@ -727,6 +939,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--depth", type=int)
     p.add_argument("--timeout", type=int)
     p.add_argument("--jobs", type=int)
+    p.add_argument("--backend", help="override formal/tools.json and design.json")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=_cmd_regress)
 
@@ -765,8 +978,26 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=_cmd_pipeline)
 
+    p = sub.add_parser("analyze", help="analyze the spec: formalizability report + SVA catalog")
+    p.add_argument("--design", required=True)
+    p.add_argument("--scaffold", action="store_true", help="write a skeleton spec_analysis.json")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--no-build", action="store_true", help="validate and report only; do not build targets")
+    p.add_argument("--run", action="store_true",
+                   help="pre-review formal run of every target (results shown in the reports; not signoff)")
+    p.add_argument("--backend", help="backend for --run (default: tools.json default, q3aformal)")
+    p.add_argument("--jobs", type=int)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=_cmd_analyze)
+
+    p = sub.add_parser("handoff", help="report ambiguities/gaps for spec, RTL and verification owners")
+    p.add_argument("--design", required=True)
+    p.set_defaults(func=_cmd_handoff)
+
     p = sub.add_parser("doctor", help="check the local toolchain and backends")
     p.add_argument("--design")
+    p.add_argument("--backend", help="check this backend instead of the configured one")
     p.set_defaults(func=_cmd_doctor)
 
     return ap
@@ -775,9 +1006,20 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
+    from fv_tools import BackendUnavailable, EXIT_BACKEND_UNAVAILABLE
     try:
         return int(args.func(args))
+    except BackendUnavailable as exc:
+        eprint(str(exc))
+        if exc.decision.get("artifact"):
+            eprint(f"decision record: {exc.decision['artifact']}")
+        return EXIT_BACKEND_UNAVAILABLE
     except FvError as exc:
+        if str(exc).startswith("BACKEND_UNAVAILABLE"):
+            eprint(str(exc))
+            eprint("USER DECISION REQUIRED - ask the user to install Q3AFORMAL or choose "
+                   "another backend with --backend; do not switch automatically.")
+            return EXIT_BACKEND_UNAVAILABLE
         eprint(f"error: {exc}")
         return 2
     except KeyboardInterrupt:

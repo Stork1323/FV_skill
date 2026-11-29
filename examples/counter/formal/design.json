@@ -24,8 +24,8 @@
     "WIDTH": 4
   },
   "formal": {
-    "backend": "yosys",
-    "depth": 8,
+    "backend": "auto",
+    "depth": 20,
     "timeout_s": 60,
     "jobs": 2,
     "induction": true,

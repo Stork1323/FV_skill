@@ -1,43 +1,43 @@
 {
   "schema_version": "1.0",
-  "updated_at": "2026-11-26T01:59:04+00:00",
+  "updated_at": "2026-11-29T07:33:13+00:00",
   "steps": {
     "extract": {
       "status": "ok",
-      "timestamp": "2026-11-26T01:58:07+00:00",
+      "timestamp": "2026-11-29T07:33:13+00:00",
       "inputs": {
         "spec_markdown": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/spec/spec.md",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/spec/spec.md",
           "exists": true,
           "sha256": "05c19cf9e3f0cb921452d82bfbcc0b58f1420b6777947d671bbbdb2596b64ab4"
         },
         "requirements": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.md",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.md",
           "exists": true,
           "sha256": "c0cd1c71c7e2e27784373ad315eb2f1aad4da79901307a058909b9ebf7fb3e37"
         },
         "rules": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/rules",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "a5558924698bce464a93a761fe06c2b7d98449ba3314eb37d7307eceec01ff4d"
+          "sha256": "5052ea74865b34522a363ae0f479d3ffb05766b74730c54dd964609907248a4e"
         }
       },
       "outputs": {
         "requirements": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.md",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.md",
           "exists": true,
           "sha256": "c0cd1c71c7e2e27784373ad315eb2f1aad4da79901307a058909b9ebf7fb3e37"
         },
         "extraction": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.json",
           "exists": true,
-          "sha256": "ced39f7fefb8312dfabc7c8f7a7fa0502633e995ef2cd7ab8ad124e4aa443fee"
+          "sha256": "c3652de2fdd11a0cbc48e93766f838e49e79bb37fd872856458b7a4200951df7"
         },
         "questions": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/reports/questions.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/reports/questions.json",
           "exists": true,
-          "sha256": "eb6a28ea14bd12a86f4ef339f1605d63dd43952afd03b94013d5cab21a25c644"
+          "sha256": "6bd94cc3a0d86d8bc89896541602056ae469649ebbc55ea0d65756745238f05a"
         }
       },
       "extra": {}
@@ -54,38 +54,38 @@
     },
     "contract": {
       "status": "ok",
-      "timestamp": "2026-11-26T01:58:35+00:00",
+      "timestamp": "2026-11-29T06:10:29+00:00",
       "inputs": {
         "requirements": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.md",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.md",
           "exists": true,
           "sha256": "c0cd1c71c7e2e27784373ad315eb2f1aad4da79901307a058909b9ebf7fb3e37"
         },
         "extraction": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.json",
           "exists": true,
-          "sha256": "ced39f7fefb8312dfabc7c8f7a7fa0502633e995ef2cd7ab8ad124e4aa443fee"
+          "sha256": "035582a8d3fd9edc88bb36912186fff927d0e487a67885efd513c58a75ac3e80"
         },
         "bundle": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/schemas/input_bundle.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/schemas/input_bundle.json",
           "exists": true,
-          "sha256": "29907095b0dc688b1167ff2c3ac812b43d212ce123bde126398fc907cd6a24ad"
+          "sha256": "befa2e08f53b13d05f33d68946c26155d862e33add34222e3f9943953da3ede3"
         },
         "contract": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/schemas/formal_contract.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/schemas/formal_contract.json",
           "exists": true,
           "sha256": "25f47a3889d5272534d156ee590ff169491c49647e4a6d408dd2bb0e7cf2ba50"
         },
         "rules": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/rules",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "a5558924698bce464a93a761fe06c2b7d98449ba3314eb37d7307eceec01ff4d"
+          "sha256": "849df62ba193343bebe7b1de6576092b216e1f4205d5f0fc48000dd4a1e5924d"
         }
       },
       "outputs": {
         "contract": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/schemas/formal_contract.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/schemas/formal_contract.json",
           "exists": true,
           "sha256": "25f47a3889d5272534d156ee590ff169491c49647e4a6d408dd2bb0e7cf2ba50"
         }
@@ -114,10 +114,10 @@
             "verification": 1
           },
           "dispositions": {
-            "formalized": 5,
-            "partially_formalized": 0,
             "not_formalizable": 0,
+            "partially_formalized": 0,
             "assumption": 0,
+            "formalized": 5,
             "out_of_scope": 0
           },
           "clarity": {
@@ -133,41 +133,41 @@
     },
     "render": {
       "status": "ok",
-      "timestamp": "2026-11-26T01:58:40+00:00",
+      "timestamp": "2026-11-29T07:33:13+00:00",
       "inputs": {
         "contract": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/schemas/formal_contract.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/schemas/formal_contract.json",
           "exists": true,
           "sha256": "25f47a3889d5272534d156ee590ff169491c49647e4a6d408dd2bb0e7cf2ba50"
         },
         "bundle": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/schemas/input_bundle.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/schemas/input_bundle.json",
           "exists": true,
-          "sha256": "29907095b0dc688b1167ff2c3ac812b43d212ce123bde126398fc907cd6a24ad"
+          "sha256": "4531ac2acbf1027d21ca7a09cb56c9cc4ee2f9a4cef0b6a54745ed0596f8d7fa"
         },
         "requirements": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/spec/requirements.md",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/spec/requirements.md",
           "exists": true,
           "sha256": "c0cd1c71c7e2e27784373ad315eb2f1aad4da79901307a058909b9ebf7fb3e37"
         },
         "rules": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/rules",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/rules",
           "kind": "dir",
           "files": 9,
-          "sha256": "a5558924698bce464a93a761fe06c2b7d98449ba3314eb37d7307eceec01ff4d"
+          "sha256": "5052ea74865b34522a363ae0f479d3ffb05766b74730c54dd964609907248a4e"
         },
         "tools": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/tools.json",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/tools.json",
           "exists": true,
-          "sha256": "5b75cd23599a2abc4769428df996cf43d3ef9d01d0dfe1013e5697be0ce40406"
+          "sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8"
         }
       },
       "outputs": {
         "sva": {
-          "path": "/private/var/folders/lm/fz6crp5d0vsd7sqzd09xkzvw0000gn/T/opencode/dual_clock_dev/formal/src",
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/src",
           "kind": "dir",
-          "files": 12,
-          "sha256": "3dd1a4abfdd21f466f9c844f884cb14144150142b9c24dccdd046a0735178650"
+          "files": 16,
+          "sha256": "6f2ea7d1365a97a297379cc8931b85438f422e1a1135f3ef3085329c1f114c0b"
         }
       },
       "extra": {}
@@ -287,6 +287,39 @@
       },
       "extra": {
         "overall": "PASS"
+      }
+    },
+    "rules": {
+      "status": "ok",
+      "timestamp": "2026-11-29T07:33:13+00:00",
+      "inputs": {
+        "spec_markdown": {
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/spec/spec.md",
+          "exists": true,
+          "sha256": "05c19cf9e3f0cb921452d82bfbcc0b58f1420b6777947d671bbbdb2596b64ab4"
+        },
+        "tools": {
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/tools.json",
+          "exists": true,
+          "sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8"
+        },
+        "design": {
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/design.json",
+          "exists": true,
+          "sha256": "2068526a9d8f80d94899098cfd31f01d39563501e373ceacea1a72403675bb87"
+        }
+      },
+      "outputs": {
+        "rules": {
+          "path": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/dual_clock/formal/rules",
+          "kind": "dir",
+          "files": 9,
+          "sha256": "5052ea74865b34522a363ae0f479d3ffb05766b74730c54dd964609907248a4e"
+        }
+      },
+      "extra": {
+        "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f",
+        "files": 8
       }
     }
   }

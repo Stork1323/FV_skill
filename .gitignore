@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# Regenerated formal outputs (never commit)
+examples/*/formal/build/

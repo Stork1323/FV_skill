@@ -1,0 +1,268 @@
+{
+  "schema_version": "1.0",
+  "design": {
+    "name": "cdc_handshake",
+    "top": "cdc_handshake",
+    "clock": {
+      "signal": "clk_a",
+      "edge": "posedge"
+    },
+    "reset": {
+      "signal": "rst_a_n",
+      "active": "low",
+      "kind": "async",
+      "cycles": 2
+    },
+    "clocks": [
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "domain": "a"
+      },
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "domain": "b"
+      }
+    ],
+    "resets": [
+      {
+        "name": "rst_a",
+        "signal": "rst_a_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2,
+        "clock": "clk_a",
+        "domain": "a",
+        "release_after": [
+          "rst_b"
+        ]
+      },
+      {
+        "name": "rst_b",
+        "signal": "rst_b",
+        "active": "high",
+        "kind": "sync",
+        "cycles": 2,
+        "clock": "clk_b",
+        "domain": "b"
+      }
+    ],
+    "parameters": {
+      "W": 4
+    },
+    "notes": "Two asynchronous clock domains; toggle handshake with two-flop synchronizers in both directions."
+  },
+  "requirements": [
+    {
+      "id": "REQ-001",
+      "feature": "F01",
+      "disposition": "formalized",
+      "reason": "Reset value of o_busy in domain A is directly observable.",
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "While `rst_a_n` is low, `o_busy` shall be 0."
+      },
+      "properties": [
+        "PRP-REQ-001-01"
+      ]
+    },
+    {
+      "id": "REQ-002",
+      "feature": "F01",
+      "disposition": "formalized",
+      "reason": "Next-edge busy set after an accepted send, sampled on clk_a.",
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`."
+      },
+      "properties": [
+        "PRP-REQ-002-01",
+        "COV-REQ-002-01"
+      ]
+    },
+    {
+      "id": "REQ-003",
+      "feature": "F02",
+      "disposition": "formalized",
+      "reason": "Synchronous reset effect on o_valid, sampled on clk_b.",
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `rst_b` is 1 on a rising edge of `clk_b`, `o_valid` shall be 0 after that edge."
+      },
+      "properties": [
+        "PRP-REQ-003-01"
+      ]
+    },
+    {
+      "id": "REQ-004",
+      "feature": "F02",
+      "disposition": "formalized",
+      "reason": "o_valid is a one-cycle pulse in domain B.",
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `o_valid` is 1, `o_valid` shall be 0 on the next rising edge of `clk_b`."
+      },
+      "properties": [
+        "PRP-REQ-004-01"
+      ]
+    },
+    {
+      "id": "REQ-005",
+      "feature": "F03",
+      "disposition": "formalized",
+      "reason": "Cross-domain bounded response: trigger on clk_a, window counted in clk_b edges.",
+      "evidence": {
+        "section": "4.3 End-to-end latency",
+        "quote": "After a send is accepted in domain A, `o_valid` shall be 1 within 3 to 5 rising edges of `clk_b`."
+      },
+      "properties": [
+        "PRP-REQ-005-01"
+      ]
+    },
+    {
+      "id": "REQ-006",
+      "feature": "F03",
+      "disposition": "formalized",
+      "reason": "Reachability of a completed transfer in domain B.",
+      "evidence": {
+        "section": "4.4 Verification scenarios",
+        "quote": "A transfer that completes with `o_valid` 1 shall be reachable after reset."
+      },
+      "properties": [
+        "COV-REQ-006-01"
+      ]
+    }
+  ],
+  "properties": [
+    {
+      "id": "PRP-REQ-001-01",
+      "req": "REQ-001",
+      "feature": "F01",
+      "domain": "a",
+      "kind": "reset_value",
+      "role": "assert",
+      "title": "o_busy is 0 while rst_a_n is low",
+      "expr": "o_busy == 1'b0",
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "While `rst_a_n` is low, `o_busy` shall be 0."
+      }
+    },
+    {
+      "id": "PRP-REQ-002-01",
+      "req": "REQ-002",
+      "feature": "F01",
+      "domain": "a",
+      "kind": "next",
+      "role": "assert",
+      "title": "an accepted send sets o_busy on the next clk_a edge",
+      "trigger": "i_send && !o_busy",
+      "expr": "o_busy == 1'b1",
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`."
+      }
+    },
+    {
+      "id": "COV-REQ-002-01",
+      "req": "REQ-002",
+      "feature": "F01",
+      "domain": "a",
+      "kind": "cover",
+      "role": "cover",
+      "title": "a send is accepted in domain A",
+      "expr": "i_send && !o_busy",
+      "severity": "info",
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`."
+      }
+    },
+    {
+      "id": "PRP-REQ-003-01",
+      "req": "REQ-003",
+      "feature": "F02",
+      "domain": "b",
+      "kind": "reset_value",
+      "role": "assert",
+      "title": "o_valid is 0 after a clk_b edge with rst_b high",
+      "expr": "o_valid == 1'b0",
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `rst_b` is 1 on a rising edge of `clk_b`, `o_valid` shall be 0 after that edge."
+      }
+    },
+    {
+      "id": "PRP-REQ-004-01",
+      "req": "REQ-004",
+      "feature": "F02",
+      "domain": "b",
+      "kind": "next",
+      "role": "assert",
+      "title": "o_valid drops on the clk_b edge after it is high",
+      "trigger": "o_valid",
+      "expr": "o_valid == 1'b0",
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `o_valid` is 1, `o_valid` shall be 0 on the next rising edge of `clk_b`."
+      }
+    },
+    {
+      "id": "PRP-REQ-005-01",
+      "req": "REQ-005",
+      "feature": "F03",
+      "domain": "a",
+      "response_domain": "b",
+      "kind": "response",
+      "role": "assert",
+      "title": "o_valid pulses within 3 to 5 clk_b edges after a send is accepted",
+      "trigger": "i_send && !o_busy",
+      "response": "o_valid",
+      "min_delay": 3,
+      "max_delay": 5,
+      "delay_source": "spec",
+      "evidence": {
+        "section": "4.3 End-to-end latency",
+        "quote": "After a send is accepted in domain A, `o_valid` shall be 1 within 3 to 5 rising edges of `clk_b`."
+      }
+    },
+    {
+      "id": "COV-REQ-006-01",
+      "req": "REQ-006",
+      "feature": "F03",
+      "domain": "b",
+      "kind": "cover",
+      "role": "cover",
+      "title": "a transfer completes with o_valid high",
+      "expr": "o_valid",
+      "severity": "error",
+      "evidence": {
+        "section": "4.4 Verification scenarios",
+        "quote": "A transfer that completes with `o_valid` 1 shall be reachable after reset."
+      }
+    }
+  ],
+  "scope": {
+    "configuration": {
+      "W": 4
+    },
+    "reset_plan": [
+      {
+        "name": "power_up",
+        "mode": "initial_only",
+        "description": "Both resets are applied together at power-up (spec section 1); mid-run resets of one domain are out of scope."
+      }
+    ],
+    "proven": [
+      "Per-domain properties and the A-to-B transfer latency from a joint power-up reset in which domain A leaves reset after domain B (spec section 1)."
+    ],
+    "not_proven": [
+      "Asymmetric (one-domain) resets after power-up.",
+      "Metastability, MTBF and data coherency beyond the handshake protocol.",
+      "Data integrity of o_data is not checked by this contract."
+    ]
+  }
+}

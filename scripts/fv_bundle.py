@@ -259,6 +259,14 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
         raise FvError("missing RTL source(s): " + ", ".join(src["missing"]))
 
     design_meta = structured.get("metadata") or {}
+    # Structural clock/reset-domain analysis: port domains for the contract
+    # validator and a CDC report.  Best effort: a failure is reported, not fatal.
+    domains: dict[str, Any] = {}
+    try:
+        from fv_domains import analyze as analyze_domains
+        domains = analyze_domains(manifest)
+    except Exception as exc:  # noqa: BLE001
+        eprint(f"warning: clock/reset-domain analysis failed: {exc}")
     from fv_rules import rules_hash
     from fv_pipeline import record
 
@@ -270,6 +278,8 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
             "top": interface["top"],
             "clock": manifest.get("clock") or {},
             "reset": manifest.get("reset") or {},
+            "clocks": manifest.get("clocks") or [],
+            "resets": manifest.get("resets") or [],
             "parameters": interface.get("parameters") or {},
             "formal": manifest.get("_formal") or {},
             "spec_revision": design_meta.get("spec_revision"),
@@ -281,7 +291,21 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
             "parameters": interface.get("parameters") or {},
             "localparams": interface.get("localparams") or {},
             "unresolved_constants": interface.get("unresolved_constants") or [],
+            "signal_domains": domains.get("signal_domains") or {},
         },
+        "domains": ({
+            "clocks": [{k: c.get(k) for k in ("name", "signal", "edge", "kind", "flops",
+                                               "source_domain") if c.get(k) is not None}
+                       for c in domains.get("clocks") or []],
+            "resets": [{k: r.get(k) for k in ("name", "signal", "kind", "active", "clock",
+                                               "domains") if r.get(k) is not None}
+                       for r in domains.get("resets") or []],
+            "crossings": [{k: x.get(k) for k in ("id", "class", "severity", "from_domains",
+                                                  "to_domain", "source", "destination", "width")}
+                          for x in domains.get("crossings") or []],
+            "mismatches": domains.get("mismatches") or [],
+            "summary": domains.get("summary") or {},
+        } if domains else {}),
         "features": features,
         "requirements": requirements,
         "parameters": params,
@@ -337,7 +361,9 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 reset: str | None = None, force: bool = False,
                 spec: str | Path | None = None,
                 rtl: str | Path | None = None,
-                sources: list[str] | None = None) -> Path:
+                sources: list[str] | None = None,
+                legacy_extraction: bool = False,
+                output_dir: str | Path | None = None) -> Path:
     project = Path(project).expanduser().resolve()
     manifest_path = project / "formal" / "design.json"
     if manifest_path.exists() and not force:
@@ -441,10 +467,30 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 **provisional,
                 "_root": str(project),
                 "_path": str(manifest_path),
-                "_paths": {"interface": str(project / "formal" / "schemas" / "design_interface.json")},
+                "_paths": {"interface": str((Path(output_dir).expanduser().resolve() if output_dir else project)
+                                            / "formal" / "schemas" / "design_interface.json")},
                 "_formal": dict(),
             })
             names = [p["name"] for p in iface["ports"] if p.get("direction") == "input"]
+            # Prefer the structural answer: which inputs really clock/reset flops.
+            suggested: dict[str, Any] = {}
+            try:
+                from fv_domains import analyze_module, netlist, suggested_design
+                _out = Path(output_dir).expanduser().resolve() if output_dir else project
+                tmp_manifest = {**provisional, "_root": str(project), "_path": str(manifest_path),
+                                "_paths": {"build": str(_out / "formal" / "build")}}
+                suggested = suggested_design(analyze_module(netlist(tmp_manifest)))
+            except Exception as exc:  # noqa: BLE001
+                eprint(f"warning: structural clock/reset inference failed: {exc}")
+            if not clock and suggested.get("clock"):
+                provisional["clock"] = suggested["clock"]
+                clock = provisional["clock"]["signal"]
+            if not reset and suggested.get("reset"):
+                provisional["reset"] = suggested["reset"]
+                reset = provisional["reset"]["signal"]
+            if suggested.get("clocks"):
+                provisional["clocks"] = suggested["clocks"]
+                provisional["resets"] = suggested.get("resets") or []
             if not clock:
                 for cand in ("i_clk", "clk", "clk_i", "clock", "i_clock", "aclk", "aclk_i"):
                     if cand in names:
@@ -468,6 +514,12 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
             provisional["clock"] = {"signal": clock or "i_clk", "edge": "posedge", "inferred": True}
             provisional["reset"] = {"signal": reset or "i_rst_n", "active": "low", "kind": "unknown", "inferred": True}
 
+    if output_dir:
+        out = Path(output_dir).expanduser().resolve()
+        try:
+            provisional["output_dir"] = str(out.relative_to(project.resolve()))
+        except ValueError:
+            provisional["output_dir"] = str(out)
     provisional["formal"] = dict(DEFAULT_FORMAL)
     provisional["formal"]["reset_cycles"] = (provisional.get("reset") or {}).get("cycles", 2)
     write_json(manifest_path, provisional)
@@ -479,7 +531,9 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
 
     ensure_tools(manifest)
     generate_rules(manifest)
-    extract_spec(manifest, quiet=True)
+    structured = (manifest.get("spec") or {}).get("structured")
+    if legacy_extraction or (structured and (project / str(structured)).is_file()):
+        extract_spec(manifest, quiet=True)
 
     print(f"wrote {manifest_path}")
     print(f"  top:   {top}")
@@ -488,11 +542,19 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
     print(f"  reset: {(provisional.get('reset') or {}).get('signal')} "
           f"({(provisional.get('reset') or {}).get('active')}-active, "
           f"{(provisional.get('reset') or {}).get('kind')})")
+    if provisional.get("clocks"):
+        print(f"  domains: {len(provisional['clocks'])} clock(s), "
+              f"{len(provisional.get('resets') or [])} reset(s) (multi-domain design)")
+        for c in provisional["clocks"]:
+            print(f"    clock {c.get('name')}: {c.get('signal') or '(internal)'} {c.get('edge') or ''}")
+        for r in provisional.get("resets") or []:
+            print(f"    reset {r.get('name')}: {r.get('active')}-active {r.get('kind')} on {r.get('clock')}")
     if (provisional.get("clock") or {}).get("inferred") or (provisional.get("reset") or {}).get("inferred"):
         print("  WARNING: clock/reset were inferred; confirm them against the spec.")
     if not provisional.get("rtl"):
         print("  NOTE: no RTL was found. Extraction can run, but formal verification needs `rtl` in design.json.")
-    print("next: python3 scripts/fv.py extract --design " + str(manifest_path))
+    if legacy_extraction:
+        print("next: python3 scripts/fv.py extract --design " + str(manifest_path))
     return manifest_path
 
 

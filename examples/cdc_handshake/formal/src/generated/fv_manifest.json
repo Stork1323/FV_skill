@@ -1,0 +1,543 @@
+{
+  "schema_version": "1.0",
+  "generated_by": "formal-sva/fv_render.py",
+  "design": {
+    "name": "cdc_handshake",
+    "top": "cdc_handshake",
+    "clock": {
+      "signal": "clk_a",
+      "edge": "posedge"
+    },
+    "reset": {
+      "signal": "rst_a_n",
+      "active": "low",
+      "kind": "async",
+      "cycles": 2
+    },
+    "clocks": [
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "domain": "a"
+      },
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "domain": "b"
+      }
+    ],
+    "resets": [
+      {
+        "name": "rst_a",
+        "signal": "rst_a_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2,
+        "clock": "clk_a",
+        "domain": "a",
+        "release_after": [
+          "rst_b"
+        ]
+      },
+      {
+        "name": "rst_b",
+        "signal": "rst_b",
+        "active": "high",
+        "kind": "sync",
+        "cycles": 2,
+        "clock": "clk_b",
+        "domain": "b"
+      }
+    ],
+    "clock_entries": [
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "domain": "a",
+        "source": null,
+        "divide_by": null
+      },
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "domain": "b",
+        "source": null,
+        "divide_by": null
+      }
+    ],
+    "reset_entries": [
+      {
+        "name": "rst_a",
+        "signal": "rst_a_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2,
+        "domain": "a",
+        "clock_signal": "clk_a",
+        "clock_edge": "posedge",
+        "release_after": [
+          "rst_b"
+        ]
+      },
+      {
+        "name": "rst_b",
+        "signal": "rst_b",
+        "active": "high",
+        "kind": "sync",
+        "cycles": 2,
+        "domain": "b",
+        "clock_signal": "clk_b",
+        "clock_edge": "posedge",
+        "release_after": []
+      }
+    ],
+    "derived_clocks": [],
+    "domains": [],
+    "parameters": {
+      "W": 4
+    },
+    "reset_cycles": 2,
+    "inputs": [
+      "clk_a",
+      "rst_a_n",
+      "clk_b",
+      "rst_b",
+      "i_send",
+      "i_data"
+    ],
+    "outputs": [
+      "o_busy",
+      "o_valid",
+      "o_data"
+    ]
+  },
+  "interface": {
+    "top": "cdc_handshake",
+    "ports": [
+      {
+        "name": "clk_a",
+        "direction": "input",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "rst_a_n",
+        "direction": "input",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "clk_b",
+        "direction": "input",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "rst_b",
+        "direction": "input",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "i_send",
+        "direction": "input",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "i_data",
+        "direction": "input",
+        "signed": false,
+        "width": 4,
+        "dims": [
+          "[3:0]"
+        ],
+        "ndims": 1,
+        "resolved": true,
+        "source_dims": [
+          "[W-1:0]"
+        ],
+        "unpacked_dims": []
+      },
+      {
+        "name": "o_busy",
+        "direction": "output",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "o_valid",
+        "direction": "output",
+        "signed": false,
+        "width": 1,
+        "dims": [],
+        "ndims": 0,
+        "resolved": true,
+        "source_dims": [],
+        "unpacked_dims": []
+      },
+      {
+        "name": "o_data",
+        "direction": "output",
+        "signed": false,
+        "width": 4,
+        "dims": [
+          "[3:0]"
+        ],
+        "ndims": 1,
+        "resolved": true,
+        "source_dims": [
+          "[W-1:0]"
+        ],
+        "unpacked_dims": []
+      }
+    ],
+    "parameters": {
+      "W": 4
+    }
+  },
+  "formal": {
+    "backend": "auto",
+    "depth": 30,
+    "timeout_s": 300,
+    "jobs": 2,
+    "induction": true,
+    "reset_cycles": 2,
+    "memory_map": true,
+    "reset_plan": "initial_only",
+    "multiclock": true
+  },
+  "start_signal": "fv_start",
+  "files": {
+    "dut": [
+      "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/cdc_handshake/src/rtl/cdc_handshake.sv"
+    ],
+    "include_dirs": [],
+    "defines": [],
+    "assumptions": null,
+    "sva_checker": "formal/src/generated/fv_sva_checker.sv",
+    "bind": "bind cdc_handshake fv_sva_checker fv_bind (.*);"
+  },
+  "contract": {
+    "path": "formal/schemas/formal_contract.json",
+    "sha256": "db53570111a1a54c5c79061934b9bd5ad18d4c013f3570636359e7ba7f609417"
+  },
+  "bundle": {
+    "path": "formal/schemas/input_bundle.json",
+    "sha256": "61346b169bf41c0ac0423d070361d25d09860841d79eb08c0215db82dc4b77ca"
+  },
+  "properties": [
+    {
+      "id": "PRP-REQ-001-01",
+      "file_san": "prp_req_001_01",
+      "req": "REQ-001",
+      "feature": "F01",
+      "kind": "reset_value",
+      "role": "assert",
+      "title": "o_busy is 0 while rst_a_n is low",
+      "severity": "error",
+      "mode": "assert",
+      "top": "fv_top_prp_req_001_01",
+      "monitor": "fv_mon_prp_req_001_01",
+      "monitor_file": "formal/src/generated/fv_prp_req_001_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_prp_req_001_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "a",
+      "clock_signal": "clk_a",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_a_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 2,
+      "skip": 1,
+      "induction": false,
+      "cover_signal": null,
+      "tags": [],
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "While `rst_a_n` is low, `o_busy` shall be 0."
+      },
+      "min_depth": 3,
+      "disable_reset": false
+    },
+    {
+      "id": "PRP-REQ-002-01",
+      "file_san": "prp_req_002_01",
+      "req": "REQ-002",
+      "feature": "F01",
+      "kind": "next",
+      "role": "assert",
+      "title": "an accepted send sets o_busy on the next clk_a edge",
+      "severity": "error",
+      "mode": "assert",
+      "top": "fv_top_prp_req_002_01",
+      "monitor": "fv_mon_prp_req_002_01",
+      "monitor_file": "formal/src/generated/fv_prp_req_002_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_prp_req_002_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "a",
+      "clock_signal": "clk_a",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_a_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 2,
+      "skip": 1,
+      "induction": true,
+      "cover_signal": null,
+      "tags": [],
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`."
+      },
+      "min_depth": 4,
+      "disable_reset": true,
+      "activated_by": "COV-REQ-002-01"
+    },
+    {
+      "id": "COV-REQ-002-01",
+      "file_san": "cov_req_002_01",
+      "req": "REQ-002",
+      "feature": "F01",
+      "kind": "cover",
+      "role": "cover",
+      "title": "a send is accepted in domain A",
+      "severity": "info",
+      "mode": "cover",
+      "top": "fv_top_cov_req_002_01",
+      "monitor": "fv_cov_cov_req_002_01",
+      "monitor_file": "formal/src/generated/fv_cov_req_002_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_cov_req_002_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "a",
+      "clock_signal": "clk_a",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_a_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 2,
+      "skip": 0,
+      "induction": false,
+      "cover_signal": "fv_cover",
+      "tags": [],
+      "evidence": {
+        "section": "4.1 Domain A send handshake",
+        "quote": "When `i_send` is 1 and `o_busy` is 0, `o_busy` shall be 1 on the next rising edge of `clk_a`."
+      },
+      "min_depth": 3,
+      "disable_reset": true
+    },
+    {
+      "id": "PRP-REQ-003-01",
+      "file_san": "prp_req_003_01",
+      "req": "REQ-003",
+      "feature": "F02",
+      "kind": "reset_value",
+      "role": "assert",
+      "title": "o_valid is 0 after a clk_b edge with rst_b high",
+      "severity": "error",
+      "mode": "assert",
+      "top": "fv_top_prp_req_003_01",
+      "monitor": "fv_mon_prp_req_003_01",
+      "monitor_file": "formal/src/generated/fv_prp_req_003_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_prp_req_003_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "b",
+      "clock_signal": "clk_b",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_b",
+      "reset_active": "high",
+      "reset_kind": "sync",
+      "reset_cycles": 2,
+      "skip": 1,
+      "induction": false,
+      "cover_signal": null,
+      "tags": [],
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `rst_b` is 1 on a rising edge of `clk_b`, `o_valid` shall be 0 after that edge."
+      },
+      "min_depth": 3,
+      "disable_reset": false
+    },
+    {
+      "id": "PRP-REQ-004-01",
+      "file_san": "prp_req_004_01",
+      "req": "REQ-004",
+      "feature": "F02",
+      "kind": "next",
+      "role": "assert",
+      "title": "o_valid drops on the clk_b edge after it is high",
+      "severity": "error",
+      "mode": "assert",
+      "top": "fv_top_prp_req_004_01",
+      "monitor": "fv_mon_prp_req_004_01",
+      "monitor_file": "formal/src/generated/fv_prp_req_004_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_prp_req_004_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "b",
+      "clock_signal": "clk_b",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_b",
+      "reset_active": "high",
+      "reset_kind": "sync",
+      "reset_cycles": 2,
+      "skip": 1,
+      "induction": true,
+      "cover_signal": null,
+      "tags": [],
+      "evidence": {
+        "section": "4.2 Domain B receive",
+        "quote": "When `o_valid` is 1, `o_valid` shall be 0 on the next rising edge of `clk_b`."
+      },
+      "min_depth": 4,
+      "disable_reset": true,
+      "activated_by": "COV-REQ-006-01"
+    },
+    {
+      "id": "PRP-REQ-005-01",
+      "file_san": "prp_req_005_01",
+      "req": "REQ-005",
+      "feature": "F03",
+      "kind": "response",
+      "role": "assert",
+      "title": "o_valid pulses within 3 to 5 clk_b edges after a send is accepted",
+      "severity": "error",
+      "mode": "assert",
+      "top": "fv_top_prp_req_005_01",
+      "monitor": "fv_mon_prp_req_005_01",
+      "monitor_file": "formal/src/generated/fv_prp_req_005_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_prp_req_005_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "a",
+      "clock_signal": "clk_a",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_a_n",
+      "reset_active": "low",
+      "reset_kind": "async",
+      "reset_cycles": 2,
+      "skip": 5,
+      "induction": true,
+      "cover_signal": null,
+      "tags": [],
+      "evidence": {
+        "section": "4.3 End-to-end latency",
+        "quote": "After a send is accepted in domain A, `o_valid` shall be 1 within 3 to 5 rising edges of `clk_b`."
+      },
+      "min_depth": 8,
+      "disable_reset": true,
+      "response_domain": "b",
+      "response_clock": null,
+      "response_reset": null,
+      "response_target": {
+        "domain": "b",
+        "clock": "clk_b",
+        "edge": "posedge",
+        "reset": "rst_b",
+        "reset_active": "high"
+      },
+      "oracle_inputs": [
+        "fv_pick"
+      ],
+      "activated_by": "COV-REQ-002-01"
+    },
+    {
+      "id": "COV-REQ-006-01",
+      "file_san": "cov_req_006_01",
+      "req": "REQ-006",
+      "feature": "F03",
+      "kind": "cover",
+      "role": "cover",
+      "title": "a transfer completes with o_valid high",
+      "severity": "error",
+      "mode": "cover",
+      "top": "fv_top_cov_req_006_01",
+      "monitor": "fv_cov_cov_req_006_01",
+      "monitor_file": "formal/src/generated/fv_cov_req_006_01_monitor.sv",
+      "top_file": "formal/src/generated/fv_cov_req_006_01_top.sv",
+      "depth": 30,
+      "clock": null,
+      "reset": null,
+      "domain": "b",
+      "clock_signal": "clk_b",
+      "clock_edge": "posedge",
+      "reset_signal": "rst_b",
+      "reset_active": "high",
+      "reset_kind": "sync",
+      "reset_cycles": 2,
+      "skip": 0,
+      "induction": false,
+      "cover_signal": "fv_cover",
+      "tags": [],
+      "evidence": {
+        "section": "4.4 Verification scenarios",
+        "quote": "A transfer that completes with `o_valid` 1 shall be reachable after reset."
+      },
+      "min_depth": 3,
+      "disable_reset": true
+    }
+  ],
+  "generated_files": [
+    "formal/src/generated/fv_sva_checker.sv",
+    "formal/src/generated/fv_prp_req_001_01_monitor.sv",
+    "formal/src/generated/fv_prp_req_001_01_top.sv",
+    "formal/src/generated/fv_prp_req_002_01_monitor.sv",
+    "formal/src/generated/fv_prp_req_002_01_top.sv",
+    "formal/src/generated/fv_cov_req_002_01_monitor.sv",
+    "formal/src/generated/fv_cov_req_002_01_top.sv",
+    "formal/src/generated/fv_prp_req_003_01_monitor.sv",
+    "formal/src/generated/fv_prp_req_003_01_top.sv",
+    "formal/src/generated/fv_prp_req_004_01_monitor.sv",
+    "formal/src/generated/fv_prp_req_004_01_top.sv",
+    "formal/src/generated/fv_prp_req_005_01_monitor.sv",
+    "formal/src/generated/fv_prp_req_005_01_top.sv",
+    "formal/src/generated/fv_cov_req_006_01_monitor.sv",
+    "formal/src/generated/fv_cov_req_006_01_top.sv"
+  ]
+}

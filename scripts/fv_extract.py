@@ -14,6 +14,8 @@ to fill it; the parser then refuses TODO markers and unknown evidence.
 
 from __future__ import annotations
 
+import json
+
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -559,6 +561,18 @@ def _write_questions_from_extraction(manifest: dict[str, Any], doc: dict[str, An
 def write_extraction_artifacts(manifest: dict[str, Any], doc: dict[str, Any]) -> dict[str, str]:
     """Persist the normalized extraction and rebuild the clarification report."""
     paths = {k: Path(v) for k, v in manifest["_paths"].items()}
+    # Keep the file byte-stable when nothing but the timestamp would change:
+    # requirements.json feeds the bundle hash, which is bound into the human
+    # SVA approval digest.  A fresh timestamp alone must not invalidate it.
+    try:
+        prev = read_json(paths["extraction"]) if Path(paths["extraction"]).is_file() else None
+    except Exception:
+        prev = None
+    if isinstance(prev, dict) and prev.get("generated_at"):
+        same = ({k: v for k, v in prev.items() if k != "generated_at"}
+                == json.loads(json.dumps({k: v for k, v in doc.items() if k != "generated_at"})))
+        if same:
+            doc["generated_at"] = prev["generated_at"]
     write_json(paths["extraction"], doc)
     _write_questions_from_extraction(manifest, doc)
     root = project_root(manifest)

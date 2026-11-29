@@ -1,0 +1,23 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-11-29T07:33:13+00:00",
+  "generated_by": "formal-sva/fv_rules.py",
+  "skill_version": "2.0.0",
+  "design": "cdc_handshake",
+  "top": "cdc_handshake",
+  "spec": "spec/spec.md",
+  "spec_sha256": "a2f732923506b488d42bd2cf5dec552c4121920a2df07b9432b66b05c4d77972",
+  "tools": "formal/tools.json",
+  "tools_sha256": "260da8265130103132bb2e8981013c9ac05f729bf4b4e8b3fedf6b57d929c2b8",
+  "files": {
+    "00-workflow.md": "2a2409418e304974cdf731132bf6900201f575f1f035d67ea8bdce251a8d86bf",
+    "10-extraction.md": "5e1bf8ce285f59288ea79aa6e7ea615f776bcb64219066643490e9ad740dac0e",
+    "20-contract.md": "71377dd443e686a0321fd2f57a695b22333df33d07290c143eb7f29cf6afef06",
+    "30-sva.md": "a05fb7ca97dcf5c42346694f4f799a3d610c11e7a0575cb8a2d320811c30d356",
+    "40-run.md": "c6bb772a4e42714ea7cd23bfd336b37cd5696c6892ae716c00ef18d2b62ca44a",
+    "50-review.md": "294aa96406a849b0ea97bb4ab8677ca5539daa604359bd3af35deb013aaf51e2",
+    "60-report.md": "c6aed95b853930ecd968e6be670ccd3ca82a2311457927b2762b41687932e7c4",
+    "70-regression.md": "ad0995db6a56cd21a11338afb5e1cf42e893d0d5cc451bcf1cb50017f8dd9070"
+  },
+  "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f"
+}

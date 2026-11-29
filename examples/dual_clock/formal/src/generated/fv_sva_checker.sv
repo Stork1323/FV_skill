@@ -11,20 +11,53 @@ module fv_sva_checker (
   input logic dbg_req_b_sync
 );
 
-  // PRP-REQ-001-01: Domain A reset clears the captured request
-  fv_prp_req_001_01: assert property (@(posedge clk_a) ((!rst_a_n)) |-> (dbg_req_a == 1'b0)) else $error("formal-sva: PRP-REQ-001-01 failed");
+  // PRP-REQ-001-01 [REQ-001] Domain A reset clears the captured request
+  fv_prp_req_001_01: assert property (
+    @(posedge clk_a)
+    (!rst_a_n)
+      |-> (dbg_req_a == 1'b0)
+  ) else $error("formal-sva: PRP-REQ-001-01 failed");
 
-  // PRP-REQ-002-01: Domain A captures a request on the next clock edge
-  fv_prp_req_002_01: assert property (@(posedge clk_a) disable iff (!rst_a_n) (((i_req && !dbg_req_a)) |=> (dbg_req_a == 1'b1))) else $error("formal-sva: PRP-REQ-002-01 failed");
+  // PRP-REQ-002-01 [REQ-002] Domain A captures a request on the next clock edge
+  fv_prp_req_002_01: assert property (
+    @(posedge clk_a) disable iff (!rst_a_n)
+    (i_req && !dbg_req_a)
+      |=> (dbg_req_a == 1'b1)
+  ) else $error("formal-sva: PRP-REQ-002-01 failed");
 
-  // PRP-REQ-003-01: Domain B reset clears the acknowledge
-  fv_prp_req_003_01: assert property (@(posedge clk_b) ((!rst_b_n)) |-> (o_ack == 1'b0)) else $error("formal-sva: PRP-REQ-003-01 failed");
+  // PRP-REQ-003-01 [REQ-003] Domain B reset clears the acknowledge
+  fv_prp_req_003_01: assert property (
+    @(posedge clk_b)
+    (!rst_b_n)
+      |-> (o_ack == 1'b0)
+  ) else $error("formal-sva: PRP-REQ-003-01 failed");
 
-  // PRP-REQ-004-01: Domain B acknowledges a synchronized request
-  fv_prp_req_004_01: assert property (@(posedge clk_b) disable iff (!rst_b_n) (((dbg_req_b_sync && !o_ack)) |=> (o_ack == 1'b1))) else $error("formal-sva: PRP-REQ-004-01 failed");
+  // PRP-REQ-004-01 [REQ-004] Domain B acknowledges a synchronized request
+  fv_prp_req_004_01: assert property (
+    @(posedge clk_b) disable iff (!rst_b_n)
+    (dbg_req_b_sync && !o_ack)
+      |=> (o_ack == 1'b1)
+  ) else $error("formal-sva: PRP-REQ-004-01 failed");
 
-  // COV-REQ-005-01: A synchronized acknowledge is reachable
-  fv_cov_req_005_01: cover property (@(posedge clk_b) disable iff (!rst_b_n) ((dbg_req_b_sync && o_ack)));
+  // COV-REQ-005-01 [REQ-005] A synchronized acknowledge is reachable
+  fv_cov_req_005_01: cover property (
+    @(posedge clk_b) disable iff (!rst_b_n)
+    (dbg_req_b_sync && o_ack)
+  );
+
+  // auto activation witness for PRP-REQ-002-01
+  // ACT-REQ-002-01 [REQ-002] auto activation witness for PRP-REQ-002-01
+  fv_act_req_002_01: cover property (
+    @(posedge clk_a) disable iff (!rst_a_n)
+    (i_req && !dbg_req_a)
+  );
+
+  // auto activation witness for PRP-REQ-004-01
+  // ACT-REQ-004-01 [REQ-004] auto activation witness for PRP-REQ-004-01
+  fv_act_req_004_01: cover property (
+    @(posedge clk_b) disable iff (!rst_b_n)
+    (dbg_req_b_sync && !o_ack)
+  );
 
 endmodule
 

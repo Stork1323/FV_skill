@@ -57,8 +57,8 @@ def run(manifest: dict[str, Any]) -> dict[str, Any]:
         "checks": checks,
         "interface_sha256": sha256_file(Path(manifest["_paths"]["interface"])) if Path(manifest["_paths"]["interface"]).is_file() else "",
     }
-    out_json = root / "formal" / "reports" / "structural.json"
-    out_md = root / "formal" / "reports" / "structural.md"
+    out_json = Path(manifest["_paths"]["reports"]) / "structural.json"
+    out_md = Path(manifest["_paths"]["reports"]) / "structural.md"
     write_json(out_json, report)
     lines = ["# Structural checks", "", f"- Overall: **{overall}**", "", "| ID | Status | Message |", "|---|---|---|"]
     for c in checks:

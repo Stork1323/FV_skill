@@ -14,12 +14,14 @@
       "kind": "async",
       "cycles": 2
     },
+    "clocks": [],
+    "resets": [],
     "parameters": {
       "WIDTH": 4
     },
     "formal": {
-      "backend": "yosys",
-      "depth": 8,
+      "backend": "auto",
+      "depth": 20,
       "timeout_s": 60,
       "jobs": 2,
       "induction": true,
@@ -84,7 +86,52 @@
       "WIDTH": 4
     },
     "localparams": {},
-    "unresolved_constants": []
+    "unresolved_constants": [],
+    "signal_domains": {
+      "q": [
+        "i_clk"
+      ],
+      "i_clk": [],
+      "i_rst_n": [],
+      "i_inc": [
+        "i_clk"
+      ]
+    }
+  },
+  "domains": {
+    "clocks": [
+      {
+        "name": "i_clk",
+        "signal": "i_clk",
+        "edge": "posedge",
+        "kind": "port",
+        "flops": 1
+      }
+    ],
+    "resets": [
+      {
+        "name": "i_rst_n",
+        "signal": "i_rst_n",
+        "kind": "async",
+        "active": "low",
+        "clock": "i_clk",
+        "domains": {
+          "i_clk": 1
+        }
+      }
+    ],
+    "crossings": [],
+    "mismatches": [],
+    "summary": {
+      "flops": 1,
+      "clock_domains": 1,
+      "port_clocks": 1,
+      "multi_domain": false,
+      "resets": 1,
+      "crossings": 0,
+      "by_class": {},
+      "unsafe": 0
+    }
   },
   "features": [
     {
@@ -129,7 +176,8 @@
       "evidence": {
         "section": "L37",
         "quote": "While `i_rst_n` is low, `q` shall be `4'b0000`. Reset assertion is asynchronous;"
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-002",
@@ -148,7 +196,8 @@
       "evidence": {
         "section": "L42",
         "quote": "`q` shall change only on the rising edge of `i_clk`."
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-003",
@@ -167,7 +216,8 @@
       "evidence": {
         "section": "L44",
         "quote": "When `i_inc` is 1 and `q` is not 15, `q` shall increment by 1 on the next rising edge of `i_clk`."
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-004",
@@ -186,7 +236,8 @@
       "evidence": {
         "section": "L46",
         "quote": "When `i_inc` is 0, `q` shall hold its value on the next rising edge of `i_clk`."
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-005",
@@ -205,7 +256,8 @@
       "evidence": {
         "section": "L48",
         "quote": "When `i_inc` is 1 and `q` is 15, `q` shall wrap to 0 on the next rising edge of `i_clk`."
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-006",
@@ -224,7 +276,8 @@
       "evidence": {
         "section": "L52",
         "quote": "A cycle with `i_inc` 1 and `q` 0 shall be reachable after reset."
-      }
+      },
+      "spec_sva": null
     },
     {
       "id": "REQ-007",
@@ -243,7 +296,8 @@
       "evidence": {
         "section": "L56",
         "quote": "The counter output `q` shall be `WIDTH` bits wide."
-      }
+      },
+      "spec_sva": null
     }
   ],
   "parameters": {
@@ -314,9 +368,11 @@
     "structured": "schemas/structured_spec.json",
     "config": "schemas/final_config.json",
     "extraction": "formal/spec/requirements.md",
-    "extraction_json": "formal/spec/requirements.json"
+    "extraction_json": "formal/spec/requirements.json",
+    "spec_sva_json": "formal/spec/spec_sva.json"
   },
-  "rules_sha256": "fdaf3dc78ee66abd65ab28ec92ddf779c60fc04ac2788047595a801b1dce32c9",
+  "spec_sva": [],
+  "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f",
   "sources": {
     "structured_spec": {
       "path": "schemas/structured_spec.json",
@@ -336,11 +392,11 @@
     },
     "extraction": {
       "path": "formal/spec/requirements.json",
-      "sha256": "ef80850c0c8aa791f9b60127f7e3237f2dbc61bf0040f4cc28b74914af892c37"
+      "sha256": "8a28deb446cff7c624384bb36449b3c678735bde9409e6ec17742aaf366778d7"
     },
     "design": {
       "path": "formal/design.json",
-      "sha256": "d629dcf1191158bf9b7043838f3325f9e37cef236fc33e7f46a9c4fee155e64b"
+      "sha256": "994225f0b39642684be70781b1691898f95c6159e701bf5846f06155e396b4bf"
     },
     "rtl": [
       {

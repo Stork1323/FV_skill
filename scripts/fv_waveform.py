@@ -14,7 +14,7 @@ import shutil
 from pathlib import Path
 from typing import Any
 
-from fv_common import project_root, read_json, rel_to, run_cmd, write_text
+from fv_common import project_root, read_json, rel_to, run_cmd, sanitize, write_text
 
 
 def _parse_vcd(path: Path) -> dict[str, Any]:
@@ -53,18 +53,20 @@ def _parse_vcd(path: Path) -> dict[str, Any]:
                 t = int(line[1:])
             except Exception:
                 pass
-        elif line[0] in "01xzXZbB" and len(line) >= 2 and line[1] != "[":
-            val = line[0]
-            vid = line[1:].strip()
-            if vid in id2:
-                id2[vid]["samples"].append((t, val))
-        elif line[0] == "b":
+        elif line[0] in "bBrR":
+            # Vector value "b0101 <id>" (checked before scalars: 'b' is not a
+            # scalar value character).
             parts = line.split()
             if len(parts) == 2:
                 val = parts[0][1:]
                 vid = parts[1]
                 if vid in id2:
                     id2[vid]["samples"].append((t, val))
+        elif line[0] in "01xzXZ" and len(line) >= 2:
+            val = line[0]
+            vid = line[1:].strip()
+            if vid in id2:
+                id2[vid]["samples"].append((t, val))
         i += 1
     # normalize to per-signal timeline
     max_t = 0
@@ -89,15 +91,46 @@ def _parse_vcd(path: Path) -> dict[str, Any]:
 # SVG snapshots were removed; VCD + GTKW are the waveform evidence/debug artifacts.
 
 
+SYNTHETIC_COMMENT = "SYNTHETIC - NOT A VERIFICATION TRACE"
+
+
+def _port_widths(manifest: dict[str, Any] | None,
+                 contract: dict[str, Any] | None = None) -> dict[str, int]:
+    widths: dict[str, int] = {}
+    sources: list[Any] = []
+    if manifest:
+        ipath = Path((manifest.get("_paths") or {}).get("interface", "") or "")
+        if str(ipath) and ipath.is_file():
+            try:
+                sources.append(read_json(ipath).get("ports") or [])
+            except Exception:
+                pass
+    sources.append(((contract or {}).get("interface") or {}).get("ports") or [])
+    for ports in sources:
+        for port in ports:
+            if not isinstance(port, dict) or not port.get("name"):
+                continue
+            try:
+                widths.setdefault(str(port["name"]), max(1, int(port.get("width") or 1)))
+            except (TypeError, ValueError):
+                widths.setdefault(str(port["name"]), 1)
+    return widths
+
+
 def _synthetic_vcd(pid: str, status: str, prop: dict[str, Any],
                    manifest: dict[str, Any] | None = None,
                    contract: dict[str, Any] | None = None) -> str:
-    """Illustrative no-trace VCD using real RTL port names when available."""
+    """Illustrative no-trace VCD using real RTL port names when available.
+
+    It is clearly marked inside the file (``$comment``) and the scope is named
+    ``synthetic`` so it cannot be mistaken for solver evidence.
+    """
     rtl_ports = _rtl_port_names(manifest, contract) if manifest else []
     rtl_set = set(rtl_ports)
+    widths = _port_widths(manifest, contract)
     design = (contract or {}).get("design") or (manifest or {}).get("design") or {}
-    clk = str(prop.get("clock") or (design.get("clock") or {}).get("signal") or "clk").strip() or "clk"
-    rst = str(prop.get("reset") or (design.get("reset") or {}).get("signal") or "rst_n").strip() or "rst_n"
+    clk = str(prop.get("clock_signal") or (design.get("clock") or {}).get("signal") or "clk").strip() or "clk"
+    rst = str(prop.get("reset_signal") or (design.get("reset") or {}).get("signal") or "rst_n").strip() or "rst_n"
 
     wanted = []
     for n in [clk, rst] + _expr_signals(prop):
@@ -113,27 +146,42 @@ def _synthetic_vcd(pid: str, status: str, prop: dict[str, Any],
 
     # VCD id chars
     id_chars = [chr(c) for c in range(33, 127) if chr(c) not in "#$"]
-    lines = ["$timescale 1ns $end", "$scope module tb $end"]
+    lines = [
+        f"$comment {SYNTHETIC_COMMENT} $end",
+        f"$comment property {pid} status {status}: no backend trace exists; "
+        "values are illustrative only $end",
+        "$timescale 1ns $end",
+        "$scope module synthetic $end",
+    ]
     var_ids: dict[str, str] = {}
+    var_w: dict[str, int] = {}
     for i, name in enumerate(wanted):
         vid = id_chars[i] if i < len(id_chars) else f"id{i}"
         var_ids[name] = vid
-        lines.append(f"$var wire 1 {vid} {name} $end")
+        width = 1 if name in (clk, rst) else widths.get(name, 1)
+        var_w[name] = width
+        rng = f" [{width - 1}:0]" if width > 1 else ""
+        lines.append(f"$var wire {width} {vid} {name}{rng} $end")
     lines.extend(["$upscope $end", "$enddefinitions $end", "#0"])
-    for name, vid in var_ids.items():
-        lines.append(f"0{vid}")
 
+    def value(name: str, bit: str) -> str:
+        if var_w[name] > 1:
+            return f"b{bit * var_w[name] if bit == '0' else '1'} {var_ids[name]}"
+        return f"{bit}{var_ids[name]}"
+
+    for name in var_ids:
+        lines.append(value(name, "0"))
     for t in range(1, 11):
         lines.append(f"#{t}")
         if clk in var_ids:
-            lines.append(f"{'1' if t % 2 == 1 else '0'}{var_ids[clk]}")
+            lines.append(value(clk, "1" if t % 2 == 1 else "0"))
         if rst in var_ids:
-            lines.append(f"{'1' if t >= 5 else '0'}{var_ids[rst]}")
-        for name, vid in var_ids.items():
+            lines.append(value(rst, "1" if t >= 5 else "0"))
+        for name in var_ids:
             if name in (clk, rst):
                 continue
             # simple illustrative toggle after reset
-            lines.append(f"{'1' if t >= 6 else '0'}{vid}")
+            lines.append(value(name, "1" if t >= 6 else "0"))
     return "\n".join(lines) + "\n"
 
 
@@ -141,9 +189,45 @@ def _norm_id(value: str) -> str:
     return re.sub(r"[^a-z0-9]", "", value.lower())
 
 
-def _trace_candidates(prop: dict[str, Any], root: Path, build: Path) -> list[Path]:
+def _id_dirnames(prop: dict[str, Any]) -> set[str]:
+    """Exact directory names a backend uses for this property (no substrings)."""
     pid = str(prop.get("id") or "")
-    pid_norm = _norm_id(pid)
+    names = {pid, pid.lower()}
+    if pid:
+        names.add(sanitize(pid).lower())
+    if prop.get("file_san"):
+        names.add(str(prop["file_san"]))
+    names.discard("")
+    return names
+
+
+_BACKEND_DIRS = {"yosys": "sat", "sat": "sat", "symbiyosys": "sby", "sby": "sby",
+                 "q3aformal": "q3aformal"}
+
+
+def _backend_dirs(prop: dict[str, Any]) -> list[str]:
+    """Build sub-directories of the backend that produced this result.
+
+    A trace left by a different backend is not evidence for this result.
+    Without backend information every known directory is searched.
+    """
+    config = prop.get("config") if isinstance(prop.get("config"), dict) else {}
+    for key in (config.get("backend_kind"), prop.get("backend_kind"),
+                config.get("backend"), prop.get("backend")):
+        d = _BACKEND_DIRS.get(str(key or "").lower())
+        if d:
+            return [d]
+    return ["sat", "sby", "q3aformal"]
+
+
+def _trace_candidates(prop: dict[str, Any], root: Path, build: Path) -> list[Path]:
+    """Trace files that belong to exactly this property's current run.
+
+    Backends clear their per-property output directories before each run, so
+    any trace found here was produced by the run recorded in the results.
+    Directories are matched by exact name, never by substring, and report log
+    directories are never scanned (they are shared by all properties).
+    """
     found: list[Path] = []
 
     def add(path: Path) -> None:
@@ -151,6 +235,8 @@ def _trace_candidates(prop: dict[str, Any], root: Path, build: Path) -> list[Pat
         if path.is_file() and path not in found:
             found.append(path)
 
+    if prop.get("trace_vcd"):
+        add(Path(str(prop["trace_vcd"])))
     for row in prop.get("counterexample") or []:
         text = str(row).strip()
         match = re.search(r"trace_(?:vcd|fst):\s*(.+)$", text)
@@ -158,22 +244,41 @@ def _trace_candidates(prop: dict[str, Any], root: Path, build: Path) -> list[Pat
             add(Path(match.group(1).strip()))
         elif re.search(r"\.(?:vcd|fst)$", text, re.I):
             add(Path(text))
-    for directory in build.rglob("*"):
-        if not directory.is_dir():
+    names = _id_dirnames(prop)
+    for backend_dir in _backend_dirs(prop):
+        base = build / backend_dir
+        if not base.is_dir():
             continue
-        if pid_norm and pid_norm in _norm_id(directory.name):
+        for name in sorted(names):
+            directory = base / name
+            if not directory.is_dir():
+                continue
+            if backend_dir == "q3aformal":
+                add(directory / "trace.vcd")
+                add(directory / "trace.fst")
             for ext in ("*.vcd", "*.fst"):
                 for path in sorted(directory.rglob(ext)):
                     add(path)
-    log = ((prop.get("bmc") or {}).get("log") or "")
-    if log:
-        log_path = root / log
-        if log_path.parent.is_dir():
-            for ext in ("*.vcd", "*.fst"):
-                for path in sorted(log_path.parent.rglob(ext)):
-                    add(path)
-    found.sort(key=lambda p: (p.suffix.lower() != ".vcd", str(p)))
-    return found
+    # Explicitly named traces (result field / counterexample rows) come first;
+    # directory hits follow, VCD before FST.
+    explicit = [p for p in found if p in set(explicit_named(prop, root))]
+    rest = sorted((p for p in found if p not in explicit),
+                  key=lambda p: (p.suffix.lower() != ".vcd", str(p)))
+    return explicit + rest
+
+
+def explicit_named(prop: dict[str, Any], root: Path) -> list[Path]:
+    out: list[Path] = []
+    raw = [str(prop.get("trace_vcd") or "")]
+    for row in prop.get("counterexample") or []:
+        m = re.search(r"trace_(?:vcd|fst):\s*(.+)$", str(row).strip())
+        if m:
+            raw.append(m.group(1).strip())
+    for r in raw:
+        if r:
+            path = Path(r)
+            out.append(path if path.is_absolute() else root / path)
+    return out
 
 
 def _materialize_vcd(candidate: Path, out_vcd: Path) -> tuple[str, str]:
@@ -464,7 +569,10 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
             vcd = _parse_vcd(out_vcd)
             signals = _pick_relevant_vcd_signals(prop, vcd, manifest, contract)
             summary = _counterexample_summary(vcd, signals)
-            _write_gtkw(out_gtkw, out_vcd, f"{pid} {status}", signals, vcd)
+            title = f"{pid} {status}"
+            if entry.get("vcd_kind") == "synthetic_no_trace":
+                title = f"SYNTHETIC {title} (not a verification trace)"
+            _write_gtkw(out_gtkw, out_vcd, title, signals, vcd)
             trace_kind = "none"
             if entry.get("vcd_kind") in ("trace", "fst_converted"):
                 if status == "FAIL":
@@ -473,11 +581,21 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
                     trace_kind = "cover_witness"
                 elif status in ("ASSUMED", "VACUOUS"):
                     trace_kind = "assumption_witness"
+                elif status in ("PROVEN", "VACUOUS_PASS", "PROVEN_UNREACHABLE"):
+                    # A passing proof has no trace; anything found is an
+                    # induction counterexample, not evidence of the pass.
+                    trace_kind = "induction_counterexample"
                 else:
                     trace_kind = "trace"
             elif entry.get("vcd_kind") == "synthetic_no_trace":
                 trace_kind = "synthetic"
-            evidence_class = "verification_trace" if trace_kind in ("counterexample", "cover_witness", "assumption_witness", "trace") else "illustrative"
+            evidence_class = ("verification_trace"
+                              if trace_kind in ("counterexample", "cover_witness",
+                                                "assumption_witness", "trace",
+                                                "induction_counterexample")
+                              else "illustrative")
+            if trace_kind == "synthetic":
+                entry["synthetic"] = True
             entry["trace_kind"] = trace_kind
             entry["evidence_class"] = evidence_class
             write_text(out_signals, json.dumps({"property": pid, "status": status, "trace_kind": trace_kind, "evidence_class": evidence_class, "signals": signals, "expr_signals": _expr_signals(prop), "counterexample_summary": summary}, indent=2) + "\n")

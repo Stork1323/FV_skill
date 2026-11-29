@@ -3,8 +3,12 @@
 SymbiYosys has no ``sat -set-at`` equivalent, so the backend generates a small
 driver wrapper that makes reset and ``fv_start`` functions of a cycle counter:
 reset is active for ``reset_cycles`` and ``fv_start`` is low on cycle 0 and high
-afterwards.  Induction uses the same wrapper with reset tied inactive and
-``fv_start`` tied high, because induction starts from an arbitrary state.
+afterwards.  With ``scope.reset_plan`` = ``free`` (the default) the reset is an
+unconstrained input (``fv_rst_free``) after the initial reset, in BMC and in
+induction, so mid-run resets are explored exactly like a commercial tool with
+a free reset.  ``initial_only`` ties the reset inactive after the initial reset
+(and throughout induction).  Designs that declare more than one clock run with
+``multiclock on`` so every clock domain advances independently.
 
 One ``.sby`` file is generated per property and phase (BMC, induction/cover).
 If ``sby`` is not installed, the backend reports a clear configuration error;
@@ -33,6 +37,11 @@ from fv_render import (
     _port_decl,
     _reset_active_expr,
     _reset_cycles,
+    depth_error,
+    derived_clocks,
+    is_multiclock,
+    reset_entries,
+    reset_plan_mode,
 )
 from fv_yosys import harness_files
 
@@ -46,46 +55,142 @@ def _qpath(path: Path | str) -> str:
     return f'"{s}"' if any(c.isspace() for c in s) else s
 
 
-def _driver_lines(design: dict[str, Any], prop: dict[str, Any], induction: bool) -> list[str]:
-    reset_sig, active, _kind = _design_reset(design, prop)
+def _reset_plan(harness: dict[str, Any]) -> str:
+    return reset_plan_mode({"reset_plan": (harness.get("formal") or {}).get("reset_plan")})
+
+
+def _tag(name: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_]+", "_", name).strip("_").lower() or "x"
+
+
+def _driver_lines(design: dict[str, Any], prop: dict[str, Any], induction: bool,
+                  plan: str = "free", multiclock: bool = False
+                  ) -> tuple[list[str], list[str], set[str]]:
+    """Environment driver of a wrapper: (lines, extra wrapper inputs, driven ports).
+
+    * Derived synchronous clocks are generated from their source clock (they
+      are not free inputs): first rise on the divide_by-th source rising edge,
+      high for floor(divide_by/2) source cycles.
+    * EVERY declared reset gets its own initial phase: active for its own
+      ``cycles`` edges of its own clock, counted from time 0, independently
+      per domain.  Afterwards it is a free input (``free``; registered on its
+      own clock edge under multiclock so it never glitches between edges) or
+      held inactive (``initial_only``).  Induction starts from an arbitrary
+      state, so only the post-initial behaviour is modelled there.
+    * ``fv_start`` is low until the first edge of the property clock.
+    """
     clock, edge = _design_clock(design, prop)
-    reset_cycles = _reset_cycles(design, prop)
-    active_value = 0 if active == "low" else 1
-    inactive_value = 1 - active_value
     lines: list[str] = []
+    inputs: list[str] = []
+    driven: set[str] = set()
+
+    for dclk in derived_clocks(design):
+        n = int(dclk["divide_by"])
+        high = n // 2
+        t = _tag(dclk["signal"])
+        src = dclk.get("source_signal")
+        if not src:
+            raise FvError(f"derived clock {dclk['name']!r}: unknown source {dclk.get('source')!r}")
+        lines += [
+            f"  // derived clock {dclk['signal']} = {src} / {n}",
+            f"  logic [7:0] fv_dv_{t};",
+            f"  initial fv_dv_{t} = 8'd0;",
+            f"  logic fv_dr_{t};",
+            f"  initial fv_dr_{t} = 1'b0;",
+            f"  always_ff @(posedge {src}) begin",
+            f"    fv_dv_{t} <= (fv_dv_{t} == 8'd{n - 1}) ? 8'd0 : fv_dv_{t} + 8'd1;",
+            f"    if (fv_dv_{t} == 8'd{n - 1}) fv_dr_{t} <= 1'b1;",
+            "  end",
+            f"  wire {dclk['signal']} = fv_dr_{t} && (fv_dv_{t} < 8'd{high});",
+        ]
+        driven.add(dclk["signal"])
+
+    decls: list[str] = []
+    reset_lines_start = len(lines)
+    for rst in reset_entries(design):
+        sig = rst["signal"]
+        if sig in driven:
+            continue
+        t = _tag(sig)
+        active_value = 0 if rst["active"] == "low" else 1
+        inactive_value = 1 - active_value
+        rclk = rst.get("clock_signal") or clock
+        redge = rst.get("clock_edge") or "posedge"
+        if plan == "free":
+            inputs.append(f"fv_rst_free_{t}")
+            after = f"fv_rst_free_{t}"
+            if multiclock:
+                lines += [
+                    f"  logic fv_rst_q_{t};",
+                    f"  initial fv_rst_q_{t} = 1'b{inactive_value};",
+                    f"  always_ff @({redge} {rclk}) fv_rst_q_{t} <= fv_rst_free_{t};",
+                ]
+                after = f"fv_rst_q_{t}"
+        else:
+            after = f"1'b{inactive_value}"
+        if induction:
+            lines.append(f"  wire {sig} = {after};")
+        else:
+            deps = [f"fv_rd_{_tag(d)}" for d in rst.get("release_after") or []]
+            dep_cond = "".join(f" && {d}" for d in deps)
+            # fv_rd_<t>: this reset finished its initial phase.  It is set at
+            # an edge of the reset's own clock once its own cycles have passed
+            # and every release_after prerequisite has been released, so the
+            # release itself is registered and never glitches.
+            decls += [
+                f"  logic [15:0] fv_rc_{t};",
+                f"  initial fv_rc_{t} = 16'd0;",
+                f"  logic fv_rd_{t};",
+                f"  initial fv_rd_{t} = 1'b0;",
+            ]
+            lines += [
+                f"  always_ff @({redge} {rclk}) begin",
+                f"    if (fv_rc_{t} != 16'hffff) fv_rc_{t} <= fv_rc_{t} + 16'd1;",
+                f"    if (!fv_rd_{t} && (fv_rc_{t} + 16'd1) >= 16'd{int(rst['cycles'])}{dep_cond})"
+                f" fv_rd_{t} <= 1'b1;",
+                "  end",
+                f"  wire {sig} = fv_rd_{t} ? {after} : 1'b{active_value};",
+            ]
+        driven.add(sig)
+    # Declare every reset-phase register before any release condition reads it.
+    lines[reset_lines_start:reset_lines_start] = decls
+
     if induction:
-        lines.append(f"  wire {reset_sig} = 1'b{inactive_value};")
         lines.append("  wire fv_start = 1'b1;")
     else:
-        lines.append("  logic [15:0] fv_cycle;")
-        lines.append("  initial fv_cycle = 16'd0;")
-        lines.append(f"  always_ff @({edge} {clock}) begin")
-        lines.append("    if (fv_cycle != 16'hffff) fv_cycle <= fv_cycle + 16'd1;")
-        lines.append("  end")
-        lines.append(f"  wire {reset_sig} = (fv_cycle < 16'd{reset_cycles}) "
-                     f"? 1'b{active_value} : 1'b{inactive_value};")
-        lines.append("  wire fv_start = (fv_cycle != 16'd0);")
-    return lines
+        lines += [
+            "  logic [15:0] fv_cycle;",
+            "  initial fv_cycle = 16'd0;",
+            f"  always_ff @({edge} {clock}) begin",
+            "    if (fv_cycle != 16'hffff) fv_cycle <= fv_cycle + 16'd1;",
+            "  end",
+            "  wire fv_start = (fv_cycle != 16'd0);",
+        ]
+    return lines, inputs, driven
 
 
 def _wrapper(harness: dict[str, Any], prop: dict[str, Any], top_module: str,
              induction: bool, cover: bool) -> str:
     design = harness.get("design") or {}
     interface = harness.get("interface") or {}
-    reset_sig, _active, _kind = _design_reset(design, prop)
+    plan = _reset_plan(harness)
+    driver, extra_inputs, driven = _driver_lines(design, prop, induction, plan,
+                                                 is_multiclock(design))
+    oracle = list(prop.get("oracle_inputs") or [])
     ports = list(interface.get("ports") or [])
     input_ports = [p for p in ports
-                   if p.get("direction") == "input" and p["name"] != reset_sig]
+                   if p.get("direction") == "input" and p["name"] not in driven]
     output_ports = [p for p in ports if p.get("direction") != "input"]
     lines = [
         f"// SymbiYosys wrapper for {prop['id']}: {prop.get('title', '')}",
         f"module {top_module} (",
     ]
     decls = ["  " + _port_decl(p, "input") for p in input_ports]
+    decls.extend(f"  input logic {name}" for name in extra_inputs + oracle)
     decls.extend("  " + _port_decl(p, "output") for p in output_ports)
     lines.append(",\n".join(decls))
     lines.append(");")
-    lines.extend(_driver_lines(design, prop, induction))
+    lines.extend(driver)
     conns = []
     for p in ports:
         name = p["name"]
@@ -99,6 +204,7 @@ def _wrapper(harness: dict[str, Any], prop: dict[str, Any], top_module: str,
                      + ", ".join(aconns) + ");")
     monitor = str(prop["monitor"])
     mconns = [f".{p['name']}({p['name']})" for p in ports] + [".fv_start(fv_start)"]
+    mconns.extend(f".{name}({name})" for name in oracle)
     if cover:
         mconns.append(".fv_cover(fv_cover)")
         lines.append("  logic fv_cover;")
@@ -144,6 +250,9 @@ def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
         f"mode {mode}",
         f"depth {depth}",
     ]
+    if multiclock:
+        # Every clock is an independent input; sby inserts clk2fflogic.
+        options.append("multiclock on")
     lines = options + [
         "",
         "[engines]",
@@ -153,8 +262,8 @@ def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
         _read_command(harness, files),
         f"prep -top {top or prop['top']} -flatten",
     ]
-    # async2sync can distort multi-clock behavior. For multi-clock/per-domain
-    # checks, omit it; this is not CDC/RDC closure.
+    # With multiclock on, sby models clocks and async resets with clk2fflogic;
+    # async2sync would collapse them.  This is not CDC/RDC closure.
     if not multiclock:
         lines.append("async2sync")
     lines += [
@@ -246,6 +355,23 @@ def _find_log(build: Path, stem: str) -> Path | None:
     return hits[0] if hits else None
 
 
+def clear_property_outputs(build: Path, logs: Path, file_san: str) -> None:
+    """Delete everything a previous run left for this property (traces, logs)."""
+    for phase in ("bmc", "induct"):
+        work = build / phase
+        if work.is_dir():
+            shutil.rmtree(work, ignore_errors=True)
+        for name in (f"{phase}.sby", f"{phase}_top.sv"):
+            try:
+                (build / name).unlink()
+            except FileNotFoundError:
+                pass
+        try:
+            (logs / f"{file_san}.{phase}.log").unlink()
+        except FileNotFoundError:
+            pass
+
+
 def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, Any],
                  depth: int | None = None, timeout_s: int | None = None,
                  induction: bool | None = None, quiet: bool = False) -> dict[str, Any]:
@@ -271,6 +397,30 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
     want_induction = want_induction and bool(prop.get("induction", True))
     mode = str(prop.get("mode") or "assert")
     cover = mode in ("cover", "assume")
+    engine = str(cfg.get("engine") or formal.get("sby_engine") or "smtbmc")
+    reset_cycles = int(prop.get("reset_cycles") or _reset_cycles(design, prop))
+    multiclock = is_multiclock(design)
+    clear_property_outputs(build, logs, file_san)
+
+    problem = depth_error(prop, actual_depth, reset_cycles)
+    if not problem:
+        try:
+            _reset_plan(harness)
+        except FvError as exc:
+            problem = str(exc)
+    if problem:
+        if not quiet:
+            eprint(f"[{pid}] ERROR: {problem}")
+        return {
+            "id": pid, "kind": prop.get("kind"), "role": prop.get("role"), "mode": mode,
+            "depth": actual_depth, "effective_depth": actual_depth,
+            "min_depth": prop.get("min_depth"), "reset_cycles": reset_cycles,
+            "timeout_s": actual_timeout, "backend": cfg.get("name"), "engine": engine,
+            "file_san": file_san, "multiclock": multiclock,
+            "reset_plan": formal.get("reset_plan"),
+            "bmc": None, "induction": None, "counterexample": [],
+            "status": "ERROR", "error": problem, "elapsed_s": 0.0,
+        }
 
     def run_phase(phase: str, ind: bool) -> dict[str, Any]:
         phase_top = f"{prop['top']}_{phase}"
@@ -279,11 +429,6 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
         files = harness_files(harness, prop) + [wrapper]
         sby_mode = "cover" if cover else ("prove" if ind else "bmc")
         sby_file = build / f"{phase}.sby"
-        design_clocks = design.get("clocks") or []
-        prop_clock = prop.get("clock") or (design.get("clock") or {}).get("signal")
-        default_clock = (design.get("clock") or {}).get("signal")
-        multiclock = bool(len(design_clocks) > 1 or prop.get("clock_domain") or
-                          (prop_clock and default_clock and str(prop_clock) != str(default_clock)))
         write_text(sby_file, _sby_text(harness, prop, sby_mode, actual_depth, files, cfg,
                                        top=phase_top, multiclock=multiclock))
         if not quiet:
@@ -315,10 +460,15 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
         "role": prop.get("role"),
         "mode": mode,
         "depth": actual_depth,
-        "reset_cycles": int(prop.get("reset_cycles") or design.get("reset_cycles") or
-                            (design.get("reset") or {}).get("cycles") or 0),
+        "reset_cycles": reset_cycles,
+        "effective_depth": actual_depth,
+        "min_depth": prop.get("min_depth"),
         "timeout_s": actual_timeout,
         "backend": cfg.get("name"),
+        "engine": engine,
+        "file_san": file_san,
+        "multiclock": multiclock,
+        "reset_plan": formal.get("reset_plan"),
         "bmc": {k: bmc.get(k) for k in
                 ("result", "line", "returncode", "timed_out", "elapsed_s", "script", "log")},
         "induction": None,

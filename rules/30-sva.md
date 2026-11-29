@@ -113,9 +113,12 @@ antecedent, count from the **last edge of the match**. Endpoints are inclusive.
    pending attempt is aborted. Also check back-to-back triggers and the first
    eligible sample after reset.
 2. Check the trigger cover under the assertion's assumptions. An unreachable
-   trigger can give an implication a vacuous pass. Review reset release,
+   trigger gives an implication a vacuous pass. The renderer adds an `ACT-*`
+   activation cover for every trigger/guard, and a pass whose activation is not
+   reached becomes `VACUOUS_PASS`. Review reset release,
    assumption ownership and search depth before interpreting that result.
-3. Use top-level DUT ports and resolved parameter values. Change the source
+3. Prefer top-level DUT ports (observable internal state only when needed, with
+   the `EXPR_INTERNAL_SIGNAL` warning) and resolved parameter values. Change the source
    contract and rerun `fv.py render` for a property edit. An unresolved
    parameter in a checker or monitor is a generation error.
 4. Compile `fv_sva_checker.sv` with the matching DUT configuration when

@@ -1,0 +1,74 @@
+{
+  "schema_version": "1.0",
+  "clocks": [
+    {
+      "name": "i_clk",
+      "signal": "i_clk",
+      "edge": "posedge",
+      "flops": 1,
+      "bits": 4,
+      "kind": "port"
+    }
+  ],
+  "resets": [
+    {
+      "name": "i_rst_n",
+      "signal": "i_rst_n",
+      "kind": "async",
+      "active": "low",
+      "domains": {
+        "i_clk": 1
+      },
+      "flops": 1,
+      "clock": "i_clk"
+    }
+  ],
+  "signal_domains": {
+    "q": [
+      "i_clk"
+    ],
+    "i_clk": [],
+    "i_rst_n": [],
+    "i_inc": [
+      "i_clk"
+    ]
+  },
+  "crossings": [],
+  "summary": {
+    "flops": 1,
+    "clock_domains": 1,
+    "port_clocks": 1,
+    "multi_domain": false,
+    "resets": 1,
+    "crossings": 0,
+    "by_class": {},
+    "unsafe": 0
+  },
+  "generated_at": "2026-11-29T07:33:13+00:00",
+  "design": {
+    "name": "counter",
+    "top": "counter"
+  },
+  "declared": {
+    "clocks": [
+      {
+        "signal": "i_clk",
+        "edge": "posedge"
+      }
+    ],
+    "resets": [
+      {
+        "signal": "i_rst_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2
+      }
+    ]
+  },
+  "mismatches": [],
+  "artifacts": {
+    "domains_json": "formal/schemas/domains.json",
+    "cdc_json": "formal/reports/cdc.json",
+    "cdc_md": "formal/reports/cdc.md"
+  }
+}

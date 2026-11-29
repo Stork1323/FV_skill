@@ -63,8 +63,22 @@ def _copy_counter(tmp: Path) -> Path:
     return dest
 
 
-def _run_cli(*args: str, cwd: Path | None = None, env: dict | None = None) -> tuple[int, str, str]:
+def _run_cli(*args: str, cwd: Path | None = None, env: dict | None = None,
+             raw: bool = False) -> tuple[int, str, str]:
     import os, subprocess
+    if (not raw and args and args[0] == "approve-sva"
+            and "--confirm" not in args and "--print-digest" not in args):
+        # Simulate the human reviewer: regenerate the catalog they read, then
+        # confirm the digest they reviewed.
+        design = args[args.index("--design") + 1]
+        rc, out, err = _run_cli("catalog", "--design", design, cwd=cwd, env=env)
+        if rc not in (0, 1):
+            return rc, out, err
+        rc, out, err = _run_cli("approve-sva", "--design", design, "--print-digest",
+                                cwd=cwd, env=env)
+        if rc != 0:
+            return rc, out, err
+        args = (*args, "--confirm", out.strip().splitlines()[-1][:12])
     e = os.environ.copy()
     # Extraction approval is legacy/non-blocking. SVA/properties approval is
     # compulsory in production; tests default to bypass unless a gate-specific
@@ -309,7 +323,7 @@ class InitTests(unittest.TestCase):
             project.mkdir()
             for name in ("spec", "schemas", "src"):
                 shutil.copytree(COUNTER / name, project / name)
-            rc, out, err = _run_cli("init", "--project", str(project))
+            rc, out, err = _run_cli("init", "--project", str(project), "--legacy-extraction")
             self.assertEqual(rc, 0, out + err)
             design = project / "formal" / "design.json"
             self.assertTrue(design.is_file())
@@ -457,7 +471,7 @@ class CounterIntegrationTests(unittest.TestCase):
         rc, out, err = _run_cli("approve-sva", "--design", str(cls.design), "--reviewer", "test")
         if rc != 0:
             raise AssertionError(f"fv.py approve-sva failed ({rc}):\n{out}\n{err}")
-        rc, out, err = _run_cli("all", "--design", str(cls.design), "--jobs", "2")
+        rc, out, err = _run_cli("all", "--design", str(cls.design), "--jobs", "2", "--backend", "yosys")
         if rc != 0:
             raise AssertionError(f"fv.py all failed ({rc}):\n{out}\n{err}")
         cls.results = json.loads(
@@ -486,7 +500,8 @@ class CounterIntegrationTests(unittest.TestCase):
         self.assertIn("## Feature coverage", report)
         root = ET.parse(reports / "junit.xml").getroot()
         self.assertEqual(root.tag, "testsuite")
-        self.assertEqual(root.get("tests"), "5")
+        # 5 contract properties + 3 auto activation covers (ACT-*).
+        self.assertEqual(root.get("tests"), "8")
         self.assertEqual(root.get("failures"), "0")
 
     def test_generated_sva_has_no_raw_contract_syntax(self) -> None:
@@ -548,7 +563,7 @@ class FailureDetectionTests(unittest.TestCase):
     def test_false_property_is_reported_with_a_counterexample(self) -> None:
         rc, out, err = _run_cli(
             "run", "--design", str(self.design), "--contract", str(self.fail_contract),
-            "--jobs", "1",
+            "--jobs", "1", "--backend", "yosys",
         )
         self.assertEqual(rc, 1, out + err)
         results = json.loads(
@@ -563,7 +578,7 @@ class FailureDetectionTests(unittest.TestCase):
             project = _copy_counter(Path(tmp))
             design = project / "formal" / "design.json"
             fail_contract = project / "formal" / "schemas" / "formal_contract_fail.json"
-            rc, out, err = _run_cli("run", "--design", str(design), "--jobs", "1", "--quiet")
+            rc, out, err = _run_cli("run", "--design", str(design), "--jobs", "1", "--backend", "yosys", "--quiet")
             self.assertEqual(rc, 0, out + err)
             rc, out, err = _run_cli(
                 "regress", "--design", str(design), "--contract", str(fail_contract), "--update"
@@ -574,7 +589,7 @@ class FailureDetectionTests(unittest.TestCase):
     def test_baseline_update_is_refused_after_a_failure(self) -> None:
         rc, out, err = _run_cli(
             "regress", "--design", str(self.design), "--contract", str(self.fail_contract),
-            "--run", "--update", "--jobs", "1",
+            "--run", "--update", "--jobs", "1", "--backend", "yosys",
         )
         self.assertEqual(rc, 2, out + err)
         self.assertIn("refusing to update the baseline", err)
@@ -587,7 +602,7 @@ class SuiteTests(unittest.TestCase):
             tmpdir = Path(tmp)
             project = _copy_counter(tmpdir)
             design = project / "formal" / "design.json"
-            rc, out, err = _run_cli("run", "--design", str(design), "--jobs", "1", "--quiet")
+            rc, out, err = _run_cli("run", "--design", str(design), "--jobs", "1", "--backend", "yosys", "--quiet")
             self.assertEqual(rc, 0, out + err)
             suite = tmpdir / "suite.json"
             suite.write_text(json.dumps({
@@ -905,10 +920,23 @@ class ExtractionTests(unittest.TestCase):
             self.assertEqual(questions["summary"]["blocking"], 1)
             self.assertEqual(questions["questions"][0]["owner"], "spec_agent")
 
-            (project / "formal" / "spec" / "answers.json").write_text(json.dumps({
+            # An answer that is not bound to the question text stays open.
+            answers_path = project / "formal" / "spec" / "answers.json"
+            answers_path.write_text(json.dumps({
                 "schema_version": "1.0",
                 "answers": {"Q-REQ-001-01": {"status": "answered",
                                              "answer": "Asynchronous, active low."}},
+            }, indent=2))
+            questions = collect(manifest, bundle=doc, contract={})
+            self.assertEqual(questions["summary"]["open"], 1)
+            self.assertIn("answer rejected", questions["questions"][0]["why"])
+
+            answers_path.write_text(json.dumps({
+                "schema_version": "1.0",
+                "answers": {"Q-REQ-001-01": {
+                    "status": "answered", "answer": "Asynchronous, active low.",
+                    "answered_by": "spec engineer",
+                    "question_sha256": questions["questions"][0]["question_sha256"]}},
             }, indent=2))
             questions = collect(manifest, bundle=doc, contract={})
             self.assertEqual(questions["summary"]["open"], 0)
@@ -981,8 +1009,11 @@ class ToolConfigTests(unittest.TestCase):
             tools = load_tools(manifest, create=False)
             self.assertEqual(tools["default"], "q3aformal")
             self.assertEqual(backend_name(manifest, tools), "q3aformal")
+            # An explicit design.json choice is honoured; the CLI override wins over it.
             manifest["_formal"]["backend"] = "yosys"
             self.assertEqual(backend_name(manifest, tools), "yosys")
+            self.assertEqual(backend_name(manifest, tools, "symbiyosys"), "symbiyosys")
+            self.assertEqual(backend_name(manifest, tools, "auto"), "yosys")
             self.assertEqual(backend_name(manifest, tools, "vc_formal"), "vc_formal")
 
     def test_invalid_result_pattern_is_reported(self) -> None:
@@ -1303,7 +1334,7 @@ class SpecOnlyWorkflowTests(unittest.TestCase):
             shutil.copytree(COUNTER / "spec", project / "spec")
             shutil.copytree(COUNTER / "src", project / "src")
             rc, out, err = _run_cli(
-                "init", "--project", str(project), "--top", "counter",
+                "init", "--project", str(project), "--top", "counter", "--legacy-extraction",
                 "--spec", str(project / "spec" / "spec.md"),
                 "--rtl", str(project / "src" / "rtl" / "filelist.f"))
             self.assertEqual(rc, 0, out + err)
@@ -1358,7 +1389,7 @@ class SpecOnlyIntegrationTests(unittest.TestCase):
             (formal / "regression").mkdir(parents=True)
 
             rc, out, err = _run_cli(
-                "init", "--project", str(project), "--top", "counter",
+                "init", "--project", str(project), "--top", "counter", "--legacy-extraction",
                 "--spec", str(project / "spec" / "spec.md"),
                 "--rtl", str(project / "src" / "rtl" / "filelist.f"))
             self.assertEqual(rc, 0, out + err)
@@ -1368,6 +1399,12 @@ class SpecOnlyIntegrationTests(unittest.TestCase):
                         formal / "schemas" / "formal_contract.json")
             shutil.copy(COUNTER / "formal" / "regression" / "baseline.json",
                         formal / "regression" / "baseline.json")
+            # The wrap-around trigger (q == 15) needs ~18 cycles to be reached;
+            # at the init default depth its activation cover would stay
+            # NOT_REACHED and signoff would (correctly) block.
+            dj = json.loads((formal / "design.json").read_text())
+            dj.setdefault("formal", {})["depth"] = 20
+            (formal / "design.json").write_text(json.dumps(dj, indent=2))
 
             # Compulsory human gate: review generated SVA/properties before run.
             rc, out, err = _run_cli(
@@ -1507,7 +1544,7 @@ class StandaloneBaselineGateTests(unittest.TestCase):
 
             rc, out, err = _run_cli(
                 "regress", "--design", str(design), "--update", "--run",
-                "--jobs", "2")
+                "--jobs", "2", "--backend", "yosys")
             self.assertEqual(rc, 1, out + err)
             self.assertIn("not updated", out + err)
             self.assertEqual(baseline.read_bytes(), before)
@@ -1520,6 +1557,6 @@ class StandaloneBaselineGateTests(unittest.TestCase):
             }), encoding="utf-8")
             rc, out, err = _run_cli(
                 "regress", "--design", str(design), "--update", "--run",
-                "--jobs", "2", "--allow-review-errors")
+                "--jobs", "2", "--backend", "yosys", "--allow-review-errors")
             self.assertEqual(rc, 0, out + err)
             self.assertNotEqual(baseline.read_bytes(), before)

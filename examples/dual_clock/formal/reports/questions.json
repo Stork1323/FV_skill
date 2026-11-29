@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0",
-  "generated_at": "2026-11-26T01:58:07+00:00",
+  "generated_at": "2026-11-29T07:33:13+00:00",
   "design": {
     "name": "dual_clock",
     "top": "dual_clock",
@@ -23,7 +23,7 @@
   "inputs": {
     "requirements": "formal/spec/requirements.md",
     "requirements_sha256": "c0cd1c71c7e2e27784373ad315eb2f1aad4da79901307a058909b9ebf7fb3e37",
-    "contract_sha256": "",
+    "contract_sha256": "25f47a3889d5272534d156ee590ff169491c49647e4a6d408dd2bb0e7cf2ba50",
     "spec_sha256": ""
   },
   "artifacts": {

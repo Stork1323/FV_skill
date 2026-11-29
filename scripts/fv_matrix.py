@@ -39,8 +39,8 @@ def report(manifest: dict[str, Any]) -> dict[str, Any]:
         "current_configuration": current,
         "rows": rows,
     }
-    out_json = root / "formal" / "reports" / "config_matrix.json"
-    out_md = root / "formal" / "reports" / "config_matrix.md"
+    out_json = Path(manifest["_paths"]["reports"]) / "config_matrix.json"
+    out_md = Path(manifest["_paths"]["reports"]) / "config_matrix.md"
     write_json(out_json, doc)
     lines = ["# Configuration matrix", "", f"- Overall: **{doc['overall']}**", "", "| # | Status | Covered by current run | Configuration |", "|---:|---|---|---|"]
     for r in rows:

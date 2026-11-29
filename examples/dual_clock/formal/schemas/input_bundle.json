@@ -12,11 +12,46 @@
       "signal": "rst_a_n",
       "active": "low",
       "kind": "async",
-      "cycles": 2
+      "cycles": 2,
+      "clock": "clk_a"
     },
+    "clocks": [
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "domain": "a"
+      },
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "domain": "b"
+      }
+    ],
+    "resets": [
+      {
+        "name": "rst_a",
+        "signal": "rst_a_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 2,
+        "domain": "a",
+        "clock": "clk_a"
+      },
+      {
+        "name": "rst_b",
+        "signal": "rst_b_n",
+        "active": "low",
+        "kind": "async",
+        "cycles": 3,
+        "domain": "b",
+        "clock": "clk_b"
+      }
+    ],
     "parameters": {},
     "formal": {
-      "backend": "yosys",
+      "backend": "auto",
       "depth": 12,
       "timeout_s": 60,
       "jobs": 2,
@@ -120,7 +155,94 @@
     ],
     "parameters": {},
     "localparams": {},
-    "unresolved_constants": []
+    "unresolved_constants": [],
+    "signal_domains": {
+      "o_ack": [
+        "clk_b"
+      ],
+      "dbg_req_a": [
+        "clk_a"
+      ],
+      "dbg_req_b_sync": [
+        "clk_b"
+      ],
+      "clk_a": [],
+      "rst_a_n": [],
+      "clk_b": [],
+      "rst_b_n": [],
+      "i_req": [
+        "clk_a"
+      ]
+    }
+  },
+  "domains": {
+    "clocks": [
+      {
+        "name": "clk_b",
+        "signal": "clk_b",
+        "edge": "posedge",
+        "kind": "port",
+        "flops": 3
+      },
+      {
+        "name": "clk_a",
+        "signal": "clk_a",
+        "edge": "posedge",
+        "kind": "port",
+        "flops": 1
+      }
+    ],
+    "resets": [
+      {
+        "name": "rst_b_n",
+        "signal": "rst_b_n",
+        "kind": "async",
+        "active": "low",
+        "clock": "clk_b",
+        "domains": {
+          "clk_b": 3
+        }
+      },
+      {
+        "name": "rst_a_n",
+        "signal": "rst_a_n",
+        "kind": "async",
+        "active": "low",
+        "clock": "clk_a",
+        "domains": {
+          "clk_a": 1
+        }
+      }
+    ],
+    "crossings": [
+      {
+        "id": "CDC-001",
+        "class": "two_flop_sync",
+        "severity": "info",
+        "from_domains": [
+          "clk_a"
+        ],
+        "to_domain": "clk_b",
+        "source": [
+          "dbg_req_a"
+        ],
+        "destination": "req_b_meta",
+        "width": 1
+      }
+    ],
+    "mismatches": [],
+    "summary": {
+      "flops": 4,
+      "clock_domains": 2,
+      "port_clocks": 2,
+      "multi_domain": true,
+      "resets": 2,
+      "crossings": 1,
+      "by_class": {
+        "two_flop_sync": 1
+      },
+      "unsafe": 0
+    }
   },
   "features": [
     {
@@ -308,7 +430,7 @@
     "spec_sva_json": "formal/spec/spec_sva.json"
   },
   "spec_sva": [],
-  "rules_sha256": "fdaf3dc78ee66abd65ab28ec92ddf779c60fc04ac2788047595a801b1dce32c9",
+  "rules_sha256": "770d9c6276bfa19106c232af8791d0af274a2b9cbdfece94ef1a6293c3f0d12f",
   "sources": {
     "structured_spec": null,
     "final_config": null,
@@ -322,11 +444,11 @@
     },
     "extraction": {
       "path": "formal/spec/requirements.json",
-      "sha256": "ced39f7fefb8312dfabc7c8f7a7fa0502633e995ef2cd7ab8ad124e4aa443fee"
+      "sha256": "c3652de2fdd11a0cbc48e93766f838e49e79bb37fd872856458b7a4200951df7"
     },
     "design": {
       "path": "formal/design.json",
-      "sha256": "29213918610ce4ebac1ce4bd998cad9e5713d60e6429740009141f073e162d8c"
+      "sha256": "2068526a9d8f80d94899098cfd31f01d39563501e373ceacea1a72403675bb87"
     },
     "rtl": [
       {
@@ -334,6 +456,6 @@
         "sha256": "5f53adb6593e4c7ebe4156848b76272812e83f30084933aa91666d3f0a7d5203"
       }
     ],
-    "rtl_set_sha256": "3d75d9af7a6fa4b56695be4c68444e298ec81b8ce3eca1e4e7d77a77bc99d6c7"
+    "rtl_set_sha256": "3945ba0b92e096ff781e79dd60ff1d525888ed4ec029c35ccae2f1aab32eb9e2"
   }
 }

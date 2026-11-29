@@ -47,6 +47,13 @@
     "auxiliary": {
       "type": "object",
       "additionalProperties": true
+    },
+    "models": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/model"
+      },
+      "description": "Spec-model (auxiliary) registers visible to every property as signals of their width."
     }
   },
   "$defs": {
@@ -86,6 +93,12 @@
                 "posedge",
                 "negedge"
               ]
+            },
+            "name": {
+              "type": "string"
+            },
+            "domain": {
+              "type": "string"
             }
           }
         },
@@ -117,6 +130,33 @@
             "cycles": {
               "type": "integer",
               "minimum": 2
+            },
+            "name": {
+              "type": "string"
+            },
+            "domain": {
+              "type": "string"
+            },
+            "clock": {
+              "type": "string",
+              "description": "Name (or signal) of the declared clock this reset is synchronized to; its initial reset phase counts edges of this clock."
+            },
+            "release_after": {
+              "description": "Reset sequencing: this reset is released (at an edge of its own clock) only after its own cycles AND after every named reset has left its initial phase.",
+              "oneOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "minItems": 1
+                }
+              ]
             }
           }
         },
@@ -152,7 +192,24 @@
               },
               "domain": {
                 "type": "string"
+              },
+              "source": {
+                "type": "string",
+                "description": "Derived synchronous clock: name of the declared, non-derived source clock."
+              },
+              "divide_by": {
+                "type": "integer",
+                "minimum": 2,
+                "description": "Derived clock rises once every divide_by source rising edges (first rise on the divide_by-th edge; 50% duty for even values, high floor(N/2) source cycles for odd)."
               }
+            },
+            "dependentRequired": {
+              "source": [
+                "divide_by"
+              ],
+              "divide_by": [
+                "source"
+              ]
             }
           }
         },
@@ -191,7 +248,25 @@
                 "type": "string"
               },
               "clock": {
-                "type": "string"
+                "type": "string",
+                "description": "Name (or signal) of the declared clock this reset belongs to; required when more than one clock is declared."
+              },
+              "release_after": {
+                "description": "Reset sequencing: this reset is released (at an edge of its own clock) only after its own cycles AND after every named reset has left its initial phase.",
+                "oneOf": [
+                  {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "minItems": 1
+                  }
+                ]
               }
             }
           }
@@ -547,6 +622,18 @@
         "spec_sva_id": {
           "type": "string",
           "description": "Requirement id (REQ-SVA-###) for compulsory spec-authored SVA."
+        },
+        "response_domain": {
+          "type": "string",
+          "description": "kind response only: destination domain; the response is sampled on the destination clock, counting destination edges strictly after the trigger edge."
+        },
+        "response_clock": {
+          "type": "string",
+          "description": "kind response only: destination clock (alternative to response_domain)."
+        },
+        "response_reset": {
+          "type": "string",
+          "description": "kind response only: destination reset (defaults to the reset of the destination domain)."
         }
       }
     },
@@ -604,6 +691,71 @@
           "items": {
             "type": "string"
           }
+        }
+      }
+    },
+    "model": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "width",
+        "next",
+        "description"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "pattern": "^m_[a-z0-9_]+$",
+          "description": "Unique; must not clash with ports, parameters or other models."
+        },
+        "width": {
+          "oneOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024
+            },
+            {
+              "type": "string",
+              "minLength": 1
+            }
+          ],
+          "description": "Bit width: an integer or a parameter expression resolved at render."
+        },
+        "domain": {
+          "type": "string",
+          "description": "Clock domain (required when more than one clock is declared)."
+        },
+        "clock": {
+          "type": "string",
+          "description": "Clock name or signal (alternative to domain)."
+        },
+        "reset": {
+          "type": "string",
+          "description": "Reset name or signal (defaults to the domain's reset)."
+        },
+        "reset_value": {
+          "type": [
+            "string",
+            "integer"
+          ],
+          "description": "Constant expression over parameters; default 0."
+        },
+        "next": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Portable next-state expression over ports, parameters and models of the same clock domain; prev/rose/fell/stable allowed."
+        },
+        "description": {
+          "type": "string",
+          "minLength": 8
+        },
+        "evidence": {
+          "$ref": "#/$defs/evidence"
+        },
+        "notes": {
+          "type": "string"
         }
       }
     }

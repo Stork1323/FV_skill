@@ -21,6 +21,10 @@ from typing import Any, Iterable
 SKILL_ROOT = Path(__file__).resolve().parents[1]
 SKILL_VERSION = "2.0.0"
 
+# Keys of DEFAULT_PATHS that are generated (relocated by design.json `output_dir`).
+GENERATED_PATH_KEYS = {"bundle", "interface", "extraction", "questions", "review", "sva",
+                       "build", "reports", "results", "rules", "state"}
+
 DEFAULT_PATHS = {
     "bundle": "formal/schemas/input_bundle.json",
     "interface": "formal/schemas/design_interface.json",
@@ -39,7 +43,7 @@ DEFAULT_PATHS = {
 }
 
 DEFAULT_FORMAL = {
-    # "auto" asks formal/tools.json; the tools file defaults to SymbiYosys.
+    # "auto" asks formal/tools.json; the tools file defaults to Q3AFORMAL.
     "backend": "auto",
     "depth": 12,
     "timeout_s": 300,
@@ -133,13 +137,35 @@ def sanitize(name: str, upper: bool = False) -> str:
     return s.upper() if upper else s
 
 
+_EMPHASIS_RE = re.compile(r"(?<![A-Za-z0-9])(\*\*|__|\*|_)(?=\S)(.+?)(?<=\S)\1(?![A-Za-z0-9])")
+
+
 def normalize_text(text: str) -> str:
-    """Whitespace/markdown-insensitive text for evidence matching."""
-    s = text.replace("\u2019", "'").replace("\u2018", "'")
+    """Whitespace/markdown-insensitive text for evidence matching.
+
+    Only presentation is removed: typographic quotes/dashes, backticks,
+    emphasis markers that *wrap* a word (``**x**``, ``*x*``, ``_x_``), and
+    line-leading Markdown structure (heading ``#``, block quote ``>``).
+    Operator characters inside text (``>``, ``<``, ``=``, ``*``, ``#``, ``_``)
+    are kept, so ``count >= 5`` never matches ``count = 5`` and ``o_valid``
+    never matches ``o valid``.
+    """
+    s = str(text or "")
+    s = s.replace("\u2019", "'").replace("\u2018", "'")
     s = s.replace("\u201c", '"').replace("\u201d", '"')
     s = s.replace("\u2013", "-").replace("\u2014", "-")
     s = s.replace("`", "")
-    s = re.sub(r"[*_#>]+", " ", s)
+    lines = []
+    for line in s.splitlines() or [s]:
+        line = re.sub(r"^\s*#{1,6}\s+", "", line)
+        line = re.sub(r"^\s*(?:>\s?)+", "", line)
+        lines.append(line)
+    s = "\n".join(lines)
+    for _ in range(3):
+        new = _EMPHASIS_RE.sub(lambda m: m.group(2), s)
+        if new == s:
+            break
+        s = new
     s = re.sub(r"\s+", " ", s)
     return s.strip().lower()
 
@@ -238,15 +264,26 @@ def load_manifest(design_arg: str | Path) -> dict[str, Any]:
         root = path.parent.resolve()
     paths = dict(DEFAULT_PATHS)
     paths.update(data.get("paths") or {})
-    resolved = {k: resolve_path(root, v) for k, v in paths.items()}
+    # Generated artifacts go to `output_dir` when design.json defines one, otherwise
+    # next to design.json (the project directory, which `init` defaults to the
+    # current working directory).  Authored inputs always stay in the project.
+    out_root = resolve_path(root, data["output_dir"]) if data.get("output_dir") else root
+    resolved = {k: resolve_path(out_root if k in GENERATED_PATH_KEYS else root, v)
+                for k, v in paths.items()}
     formal = dict(DEFAULT_FORMAL)
     formal.update(data.get("formal") or {})
     data = dict(data)
     data["_path"] = str(path.resolve())
     data["_root"] = str(root.resolve())
+    data["_out"] = str(Path(out_root).resolve())
     data["_paths"] = {k: str(v) for k, v in resolved.items()}
     data["_formal"] = formal
     return data
+
+
+def output_root(manifest: dict[str, Any]) -> Path:
+    """Directory that holds generated artifacts (``output_dir`` or the project root)."""
+    return Path(manifest.get("_out") or manifest.get("_root") or ".")
 
 
 def design_paths(manifest: dict[str, Any]) -> dict[str, Path]:

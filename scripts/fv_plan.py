@@ -18,6 +18,25 @@ def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
 
 
+def _reset_plan_items(raw: Any) -> list[dict[str, Any]]:
+    """Normalise scope.reset_plan (string, dict or list) into a list of dicts."""
+    default = {"name": "cold_reset", "mode": "free",
+               "description": "Reset asserted for the configured reset_cycles, then a free input."}
+    if not raw:
+        return [default]
+    if isinstance(raw, str):
+        return [{**default, "mode": raw, "name": raw}]
+    if isinstance(raw, dict):
+        return [{**default, **raw}]
+    out = []
+    for item in raw if isinstance(raw, list) else []:
+        if isinstance(item, dict):
+            out.append({**default, **item})
+        elif isinstance(item, str):
+            out.append({**default, "mode": item, "name": item})
+    return out or [default]
+
+
 def build(manifest: dict[str, Any], contract: dict[str, Any] | None = None,
           bundle: dict[str, Any] | None = None, results: dict[str, Any] | None = None) -> dict[str, Any]:
     paths = {k: Path(v) for k, v in manifest["_paths"].items()}
@@ -67,9 +86,7 @@ def build(manifest: dict[str, Any], contract: dict[str, Any] | None = None,
         "contract_sha256": sha256_file(paths["contract"]) if paths["contract"].is_file() else "",
         "config_scope": scope.get("configuration") or {},
         "configurations": scope.get("configurations") or [],
-        "reset_plan": scope.get("reset_plan") or [{
-            "name": "cold_reset", "description": "Reset asserted for configured reset_cycles before checks arm."
-        }],
+        "reset_plan": _reset_plan_items(scope.get("reset_plan")),
         "exclusions": scope.get("exclusions") or [],
         "requirements": req_rows,
         "closure_criteria": [
@@ -103,7 +120,7 @@ def markdown(plan: dict[str, Any]) -> str:
         lines.append(f"| `{r['requirement']}` | {r.get('disposition')} | {checks} | {deps} | {r.get('closure')} |")
     lines += ["", "## Reset plan", ""]
     for item in plan.get("reset_plan") or []:
-        lines.append(f"- **{item.get('name')}**: {item.get('description','')}")
+        lines.append(f"- **{item.get('name')}** (`{item.get('mode', 'free')}`): {item.get('description','')}")
     lines += ["", "## Exclusions", ""]
     for item in plan.get("exclusions") or []:
         lines.append(f"- {item}")

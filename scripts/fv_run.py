@@ -34,17 +34,18 @@ from fv_yosys import load_harness
 
 RUN_SCHEMA_VERSION = "1.1"
 
-BAD_ERROR = {"FAIL", "ERROR", "TIMEOUT", "INCOMPLETE_OBLIGATION"}
+BAD_ERROR = {"FAIL", "ERROR", "TIMEOUT", "INCOMPLETE_OBLIGATION", "VACUOUS_PASS"}
 WARN_ERROR = {"UNREACHABLE", "VACUOUS", "NOT_REACHED_WITHIN_BOUND", "ASSUMED_UNCHECKED"}
 
 STATUS_REASONS = {
-    "PROVEN": "The base case passed and the induction step proved the property for all reachable states under the recorded assumptions and configuration.",
+    "PROVEN": "Unbounded proof (k-induction, or a PDR certificate re-checked by the tool) for all reachable states under the recorded assumptions, reset model and configuration; activation was checked separately.",
     "BMC_PASS": "No counterexample was found within the bounded search, but induction did not prove the property; this is bounded evidence, not an unbounded proof.",
     "PARTIALLY_PROVEN": "Some required proof obligations discharged, but at least one required obligation remains bounded, missing, or inconclusive.",
     "COVERED": "The solver found a witness trace that reaches the cover condition within the configured bound.",
     "NOT_REACHED_WITHIN_BOUND": "No witness was found within the configured bound; this does not prove the scenario unreachable.",
     "PROVEN_UNREACHABLE": "The backend proved the cover condition is unreachable under the recorded assumptions and configuration.",
     "UNREACHABLE": "The backend reported the cover condition unreachable within the selected proof mode; treat as not reached/proven-unreachable only when the backend classifies it explicitly.",
+    "VACUOUS_PASS": "The assertion did not fail, but its trigger/guard is unreachable under the assumptions, so it checked nothing; the environment is over-constrained, the scenario is impossible, or the RTL never produces it.",
     "VACUOUS": "The assumption's active guard/antecedent was not reached, so the assumption may be vacuous and provide no useful constraint.",
     "ASSUMED": "The assumption was reachable and active in at least one witness within the bound.",
     "ASSUMED_UNCHECKED": "The assumption was not checked for satisfiability/reachability in this run.",
@@ -167,6 +168,13 @@ def triage(prop: dict[str, Any]) -> str:
                 "scenario is legal, add environment assumptions/stimulus, or increase "
                 "the depth. Do not treat this as proven unreachable unless the backend "
                 "explicitly proves it.")
+    if status == "VACUOUS_PASS":
+        act = prop.get("activation") or {}
+        return ("The assertion passed vacuously: its activation condition "
+                f"`{act.get('condition') or ''}` was never reached"
+                + (f" (witness {act.get('witness')} {act.get('witness_status')})" if act.get("witness") else "")
+                + ". Check the assumptions for over-constraint, the reset sequence and the "
+                "depth; if the scenario is legal per the spec, report it to the RTL/spec owner.")
     if status == "VACUOUS":
         return ("The assumption's active condition is unreachable within the depth, so "
                 "the assumption may be vacuous. Review its guard or add a cover for it.")
@@ -175,7 +183,9 @@ def triage(prop: dict[str, Any]) -> str:
                 "This is not a proof; increase depth, add invariants, or inspect the "
                 "induction log.")
     if status == "PROVEN":
-        return "Temporal induction succeeded after a passing BMC base case."
+        return ("Unbounded proof succeeded (k-induction after a passing base case, or a "
+                "checked PDR certificate). It holds only under the recorded assumptions, "
+                "reset model and configuration.")
     if status == "COVERED":
         return "A witness was found within the depth."
     if status == "ASSUMED":
@@ -189,7 +199,7 @@ def _property_aggregate(props: list[dict[str, Any]], disposition: str = "") -> s
         return "NOT_FORMALIZED"
     statuses = [str(p.get("status")) for p in props]
     roles = [str(p.get("role")) for p in props]
-    for bad in ("ERROR", "TIMEOUT", "FAIL"):
+    for bad in ("ERROR", "TIMEOUT", "FAIL", "VACUOUS_PASS"):
         if bad in statuses:
             return bad
     # An assumption-only requirement is satisfied only by assumption checks.
@@ -200,7 +210,9 @@ def _property_aggregate(props: list[dict[str, Any]], disposition: str = "") -> s
             return "ASSUMED"
         return "INCOMPLETE_OBLIGATION"
     assertions = [p for p in props if p.get("role") == "assert"]
-    covers = [p for p in props if p.get("role") == "cover"]
+    # Auto activation covers act through the assertion they activate (see
+    # fv_coverage.apply_activation); they do not decide the requirement on their own.
+    covers = [p for p in props if p.get("role") == "cover" and not p.get("auto")]
     assert_statuses = [str(p.get("status")) for p in assertions]
     cover_statuses = [str(p.get("status")) for p in covers]
     if any(p.get("status") in ("UNREACHABLE", "NOT_REACHED_WITHIN_BOUND")
@@ -243,6 +255,12 @@ def _overall(properties: list[dict[str, Any]], requirements: list[dict[str, Any]
         status = p.get("status")
         if status in BAD_ERROR:
             return "FAIL"
+        if p.get("auto"):
+            continue  # judged through the assertion it activates
+        if p.get("role") == "assume" and status == "VACUOUS":
+            # An unsatisfiable environment rule makes every proof under it vacuous,
+            # whatever severity the assumption carries.
+            return "FAIL"
         if status in WARN_ERROR and p.get("severity") == "error":
             return "FAIL"
     for req in requirements or []:
@@ -267,6 +285,7 @@ def _summary(properties: list[dict[str, Any]], requirements: list[dict[str, Any]
         "unreachable": counts.get("UNREACHABLE", 0) + counts.get("PROVEN_UNREACHABLE", 0),
         "assumed": counts.get("ASSUMED", 0),
         "vacuous": counts.get("VACUOUS", 0),
+        "vacuous_pass": counts.get("VACUOUS_PASS", 0),
         "partial": sum(1 for r in requirements if r.get("disposition") == "partially_formalized"),
         "incomplete_obligations": counts.get("INCOMPLETE_OBLIGATION", 0),
         "fail": counts.get("FAIL", 0),
@@ -484,6 +503,32 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
     elif regression.get("overall") == "WARN":
         warnings.append("regression comparison has warnings")
 
+    # Functional correctness: every mandatory feature must be demonstrated by
+    # activated (non-vacuous) checks and at least one witness.
+    fc = results.get("feature_correctness") or {}
+    blocked_features = [str(f.get("id")) for f in fc.get("features") or []
+                        if f.get("blocking") and str(f.get("id")) not in excepted
+                        and f"feature:{f.get('id')}" not in excepted]
+    if blocked_features:
+        blocking.append("mandatory features not demonstrated: " + ", ".join(
+            f"{f.get('id')}={f.get('verdict')}" for f in fc.get("features") or []
+            if str(f.get("id")) in blocked_features))
+    dcov = fc.get("domain_coverage") or {}
+    if dcov.get("multi_domain"):
+        bad_domains = [f"{d['domain']}={d['verdict']}" for d in dcov.get("domains") or []
+                       if d.get("verdict") in ("NOT_CHECKED", "NOT_EXERCISED")
+                       and f"domain:{d['domain']}" not in excepted]
+        if bad_domains:
+            blocking.append("clock domains not verified: " + ", ".join(bad_domains))
+    unchecked_act = [str(p.get("id")) for p in props if p.get("role") == "assert"
+                     and (p.get("activation") or {}).get("status") == "UNCHECKED"
+                     and str(p.get("id")) not in excepted and f"prop:{p.get('id')}" not in excepted]
+    if unchecked_act:
+        blocking.append("assertions without activation witness (possible vacuous pass): "
+                        + ", ".join(sorted(unchecked_act)))
+    if results.get("sva_approval_bypassed"):
+        blocking.append("SVA human approval was bypassed (FV_ALLOW_MISSING_SVA_APPROVAL test mode)")
+
     ledger_summary = ledger.get("summary") or {}
     unmapped = int(ledger_summary.get("unmapped") or 0)
     if unmapped > 0:
@@ -492,11 +537,20 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
     # Signoff: execution/bounded checks can pass without full proof closure.
     signoff_ready = not blocking
     strict_blocking = list(blocking)
-    proof_complete = all(r.get("status") == "PROVEN" for r in reqs
-                         if r.get("disposition") == "formalized")
+    role_by_id = {str(p.get("id")): p.get("role") for p in props}
+
+    def _closed(r: dict[str, Any]) -> bool:
+        # A pure reachability requirement (only explicit covers) is closed by a witness.
+        ids = [str(x) for x in r.get("properties") or []]
+        roles = {role_by_id.get(i) for i in ids if not str(i).startswith("ACT-")}
+        if roles == {"cover"}:
+            return r.get("status") in ("COVERED",)
+        return r.get("status") == "PROVEN"
+
+    proof_complete = all(_closed(r) for r in reqs if r.get("disposition") == "formalized")
     if not proof_complete:
         unproven = [str(r.get("id")) for r in reqs
-                    if r.get("disposition") == "formalized" and r.get("status") != "PROVEN"]
+                    if r.get("disposition") == "formalized" and not _closed(r)]
         unproven = [rid for rid in unproven if rid not in excepted and f"req:{rid}" not in excepted]
         if unproven:
             strict_blocking.append(
@@ -833,7 +887,7 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
     harness = (ensure_harness(manifest, contract_path, depth, quiet) if render_if_stale
                else load_harness(manifest))
     from fv_pipeline import check_sva_approval
-    check_sva_approval(manifest)
+    approval_state = check_sva_approval(manifest)
     contract, bundle = _load_contract_bundle(manifest, contract_path, harness)
     root = project_root(manifest)
     props = list(harness.get("properties") or [])
@@ -924,15 +978,19 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         prop_hash = hashlib.sha256(
             json.dumps({k: prop.get(k) for k in sorted(prop.keys())}, sort_keys=True, default=str).encode("utf-8")
         ).hexdigest()
+        # Auto activation covers are not in the contract: their semantics come
+        # from the rendered harness entry, so regression compares them stably.
+        sem_src = cprop or (prop if prop.get("auto") else {})
         semantic = {
-            k: cprop.get(k) for k in (
+            k: sem_src.get(k) for k in (
                 "id", "req", "feature", "kind", "role", "title", "when", "expr",
                 "trigger", "response", "min_delay", "max_delay", "signal", "cycles",
                 "disable_reset", "depth", "severity", "tags", "evidence",
                 "obligation", "owner", "intent", "proof", "configurations",
                 "delay_source", "induction_helpers", "limitations", "spec_sva_id",
-                "clock", "reset", "domain",
-            ) if cprop.get(k) is not None
+                "clock", "reset", "domain", "activates",
+                "response_domain", "response_clock", "response_reset",
+            ) if sem_src.get(k) is not None
         }
         semantic_sha = hashlib.sha256(
             json.dumps(semantic, sort_keys=True, default=str).encode("utf-8")
@@ -963,6 +1021,12 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
             "clock": prop.get("clock") or cprop.get("clock"),
             "reset": prop.get("reset") or cprop.get("reset"),
             "domain": prop.get("domain") or cprop.get("domain"),
+            "response_domain": cprop.get("response_domain") or prop.get("response_domain"),
+            "response_clock": cprop.get("response_clock") or prop.get("response_clock"),
+            "response_reset": cprop.get("response_reset") or prop.get("response_reset"),
+            "auto": bool(prop.get("auto")),
+            "activates": prop.get("activates"),
+            "activated_by": prop.get("activated_by"),
             "run_id": run_fingerprint,
             "config": {
                 "design": (contract.get("design") or {}).get("name"),
@@ -970,7 +1034,8 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
                 "parameters": (contract.get("design") or {}).get("parameters"),
                 "backend": backend_info.get("name"),
                 "backend_kind": backend_info.get("kind"),
-                "depth": run.get("depth"),
+                "engine": run.get("engine") or backend_cfg.get("engine"),
+                "depth": run.get("effective_depth") or run.get("depth"),
                 "reset_cycles": prop.get("reset_cycles"),
                 "clock": (prop.get("clock") or {}).get("signal") if isinstance(prop.get("clock"), dict) else prop.get("clock"),
                 "reset": (prop.get("reset") or {}).get("signal") if isinstance(prop.get("reset"), dict) else prop.get("reset"),
@@ -991,11 +1056,24 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         if merged.get("status") in ("ERROR", "TIMEOUT", "FAIL") and not (merged.get("error") or merged.get("bmc")):
             merged["status"] = "ERROR"
             merged["error"] = "incomplete backend result: missing diagnostic artifacts"
+        ordered.append(merged)
+    # Non-vacuity: link every assertion to its activation witness and downgrade
+    # a pass whose trigger was never reached to VACUOUS_PASS.
+    from fv_coverage import apply_activation, feature_correctness
+    activation_summary = apply_activation(ordered)
+    for merged in ordered:
         merged["status_reason"] = status_reason(merged)
         merged["triage"] = triage(merged)
-        ordered.append(merged)
     requirements = _requirements(contract, bundle, ordered)
     features = _features(bundle, requirements)
+    try:
+        from fv_questions import collect as collect_questions
+        questions_doc = collect_questions(manifest, bundle=bundle, contract=contract)
+    except Exception:
+        questions_doc = {}
+    correctness = feature_correctness(bundle, requirements, ordered, questions_doc)
+    from fv_coverage import domain_coverage
+    correctness["domain_coverage"] = domain_coverage(bundle, contract, ordered)
     assumptions = [
         {
             "id": p.get("id"),
@@ -1029,6 +1107,9 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         "properties": ordered,
         "requirements": requirements,
         "features": features,
+        "feature_correctness": correctness,
+        "sva_approval_bypassed": bool(approval_state.get("test_bypass")),
+        "activation": activation_summary,
         "assumptions": assumptions,
         "limitations": _limitations(harness, backend),
         "elapsed_s": round(time.time() - started, 3),
@@ -1212,6 +1293,24 @@ def _merge_waveform_artifacts(manifest: dict[str, Any], results: dict[str, Any],
     arts["waveforms_index"] = rel_to(root, Path(manifest["_paths"]["reports"]) / "waveforms" / "index.json")
 
 
+def write_handoff(manifest: dict[str, Any], results: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Rebuild formal/reports/handoff.{json,md} from questions, contract gaps and results."""
+    from fv_coverage import contract_gaps
+    from fv_handoff import build as build_handoff, write as write_handoff_doc
+    from fv_questions import collect as collect_questions
+    paths = {k: Path(v) for k, v in manifest["_paths"].items()}
+    bundle = read_json(paths["bundle"]) if paths["bundle"].is_file() else {}
+    contract = read_json(paths["contract"]) if paths["contract"].is_file() else {}
+    questions = collect_questions(manifest, bundle=bundle or None, contract=contract)
+    gaps = contract_gaps(bundle, contract) if bundle and contract else []
+    doc = build_handoff(manifest, questions, results, gaps, (bundle or {}).get("domains") or {})
+    artifacts = write_handoff_doc(manifest, doc)
+    if results is not None:
+        results.setdefault("artifacts", {}).update(artifacts)
+        results["handoff"] = {"status": doc["status"], "summary": doc["summary"]}
+    return doc
+
+
 def write_artifacts(manifest: dict[str, Any], results: dict[str, Any],
                     allow_review_errors: bool = False) -> None:
     """Write results.json, report.md, report.json, junit.xml, catalog, and waveforms."""
@@ -1230,6 +1329,22 @@ def write_artifacts(manifest: dict[str, Any], results: dict[str, Any],
         results.setdefault("artifacts", {}).update(write_catalog(manifest, results))
     except Exception as exc:
         results.setdefault("warnings", []).append(f"catalog generation failed: {exc}")
+    try:
+        from fv_coverage import markdown as fc_markdown
+        fc = results.get("feature_correctness")
+        if fc:
+            write_json(reports / "feature_correctness.json", fc)
+            write_text(reports / "feature_correctness.md", fc_markdown(fc))
+            results.setdefault("artifacts", {}).update({
+                "feature_correctness_json": rel_to(root, reports / "feature_correctness.json"),
+                "feature_correctness_md": rel_to(root, reports / "feature_correctness.md"),
+            })
+    except Exception as exc:
+        results.setdefault("warnings", []).append(f"feature correctness report failed: {exc}")
+    try:
+        write_handoff(manifest, results)
+    except Exception as exc:
+        results.setdefault("warnings", []).append(f"handoff report failed: {exc}")
     results["signoff"] = compute_signoff(results, manifest, allow_review_errors=allow_review_errors)
     write_json(results_path, results)
     write_text(reports / "report.md", _markdown(results))

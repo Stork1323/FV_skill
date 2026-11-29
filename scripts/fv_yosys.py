@@ -36,7 +36,19 @@ from fv_common import (
     write_json,
     write_text,
 )
-from fv_render import RENDER_SCHEMA_VERSION, _design_reset, _reset_cycles
+from fv_render import (
+    RENDER_SCHEMA_VERSION,
+    _design_reset,
+    _reset_cycles,
+    depth_error,
+    is_multiclock,
+    reset_entries,
+    reset_plan_mode,
+    reset_release_steps,
+)
+
+MULTICLOCK_ERROR = "multi-clock not supported by yosys sat backend; use symbiyosys or q3aformal"
+
 
 GOOD_ASSERT = {"PROVEN", "BMC_PASS"}
 GOOD_COVER = {"COVERED"}
@@ -116,22 +128,58 @@ def _prep_commands(harness: dict[str, Any], prop: dict[str, Any]) -> list[str]:
     return commands
 
 
+def _all_resets(design: dict[str, Any], prop: dict[str, Any]) -> list[tuple[str, str, int]]:
+    """(signal, active, cycles) of every declared reset, the property's first.
+
+    The sat backend is single-clock, so every reset counts edges of that one
+    clock; each keeps its own initial ``cycles``.
+    """
+    signal, active, _kind = _design_reset(design, prop)
+    release = reset_release_steps(design)
+    out = [(signal, active, max(_reset_cycles(design, prop), release.get(signal, 0)))]
+    for rst in reset_entries(design):
+        if rst["signal"] != signal:
+            out.append((rst["signal"], rst["active"],
+                        int(release.get(rst["signal"], rst["cycles"]))))
+    return out
+
+
 def _reset_args(harness: dict[str, Any], prop: dict[str, Any], depth: int) -> list[str]:
     design = harness.get("design") or {}
-    signal, active, _kind = _design_reset(design, prop)
-    cycles = _reset_cycles(design, prop)
+    resets = _all_resets(design, prop)
+    signal, _active, cycles = resets[0]
     if not signal:
         raise FvError("harness has no reset signal")
     if cycles < 2:
         raise FvError(f"reset_cycles={cycles} is too small; need at least 2")
     if depth <= cycles:
         raise FvError(f"depth {depth} must be greater than reset_cycles {cycles}")
-    active_value = 0 if active == "low" else 1
-    inactive_value = 1 - active_value
+    plan = harness_reset_plan(harness)
     args: list[str] = []
-    for t in range(1, depth + 1):
-        value = active_value if t <= cycles else inactive_value
-        args.extend(["-set-at", str(t), signal, str(value)])
+    for sig, active, rcycles in resets:
+        active_value = 0 if active == "low" else 1
+        inactive_value = 1 - active_value
+        for t in range(1, depth + 1):
+            if t <= rcycles:
+                args.extend(["-set-at", str(t), sig, str(active_value)])
+            elif plan == "initial_only":
+                args.extend(["-set-at", str(t), sig, str(inactive_value)])
+            # reset_plan "free": after its initial phase each reset is an
+            # unconstrained input, so mid-run resets are explored.
+    return args
+
+
+def harness_reset_plan(harness: dict[str, Any]) -> str:
+    return reset_plan_mode({"reset_plan": (harness.get("formal") or {}).get("reset_plan")})
+
+
+def _induction_reset_args(harness: dict[str, Any], prop: dict[str, Any]) -> list[str]:
+    if harness_reset_plan(harness) != "initial_only":
+        return []
+    design = harness.get("design") or {}
+    args: list[str] = []
+    for sig, active, _cycles in _all_resets(design, prop):
+        args.extend(["-set", sig, "1" if active == "low" else "0"])
     return args
 
 
@@ -172,6 +220,7 @@ def _sat_line(harness: dict[str, Any], prop: dict[str, Any], depth: int,
         if skip > 0:
             args.extend(["-tempinduct-skip", str(skip)])
         args.extend(_start_args_induction(depth))
+        args.extend(_induction_reset_args(harness, prop))
     else:
         args.extend(_reset_args(harness, prop, depth))
         args.extend(_start_args(depth))
@@ -264,6 +313,20 @@ def _run_yosys(script: str, script_path: Path, log_path: Path, cwd: Path,
     return res
 
 
+def clear_property_outputs(build: Path, logs: Path, file_san: str) -> None:
+    """Delete the traces, scripts and logs a previous run left for a property."""
+    for name in ("trace.vcd", "induct_trace.vcd", "bmc.ys", "induct.ys"):
+        try:
+            (build / name).unlink()
+        except FileNotFoundError:
+            pass
+    for name in (f"{file_san}.bmc.log", f"{file_san}.induct.log"):
+        try:
+            (logs / name).unlink()
+        except FileNotFoundError:
+            pass
+
+
 def run_property(harness: dict[str, Any], prop: dict[str, Any],
                  depth: int | None = None, timeout_s: int | None = None,
                  induction: bool | None = None, quiet: bool = False) -> dict[str, Any]:
@@ -281,14 +344,37 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any],
 
     actual_depth = int(depth or prop.get("depth") or formal.get("depth") or 12)
     reset_cycles = int(prop.get("reset_cycles") or _reset_cycles(design, prop))
-    if actual_depth <= reset_cycles:
-        raise FvError(
-            f"property {pid}: depth {actual_depth} must be greater than "
-            f"reset_cycles {reset_cycles} for its reset domain"
-        )
     actual_timeout = int(timeout_s or formal.get("timeout_s") or 300)
     want_induction = bool(formal.get("induction", True) if induction is None else induction)
     want_induction = want_induction and bool(prop.get("induction", True))
+
+    # Remove every per-property output of an earlier run first, so a stale
+    # trace/log can never be attached to this run's result.
+    clear_property_outputs(build, logs, file_san)
+
+    def early_error(message: str) -> dict[str, Any]:
+        if not quiet:
+            eprint(f"[{pid}] ERROR: {message}")
+        return {
+            "id": pid, "kind": prop.get("kind"), "role": prop.get("role"),
+            "mode": prop.get("mode"), "depth": actual_depth,
+            "effective_depth": actual_depth, "min_depth": prop.get("min_depth"),
+            "reset_cycles": reset_cycles, "timeout_s": actual_timeout,
+            "backend": "yosys", "engine": "sat", "file_san": file_san,
+            "reset_plan": formal.get("reset_plan"),
+            "bmc": None, "induction": None, "counterexample": [],
+            "status": "ERROR", "error": message, "elapsed_s": 0.0,
+        }
+
+    if is_multiclock(design):
+        return early_error(MULTICLOCK_ERROR)
+    problem = depth_error(prop, actual_depth, reset_cycles)
+    if problem:
+        return early_error(problem)
+    try:
+        harness_reset_plan(harness)
+    except FvError as exc:
+        return early_error(str(exc))
 
     read = _read_command(harness, prop)
     prep = "\n".join(_prep_commands(harness, prop))
@@ -307,8 +393,14 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any],
         "role": prop.get("role"),
         "mode": prop.get("mode"),
         "depth": actual_depth,
+        "effective_depth": actual_depth,
+        "min_depth": prop.get("min_depth"),
         "reset_cycles": reset_cycles,
         "timeout_s": actual_timeout,
+        "backend": "yosys",
+        "engine": "sat",
+        "file_san": file_san,
+        "reset_plan": formal.get("reset_plan"),
         "bmc": {
             "result": bmc_parsed["result"],
             "line": bmc_parsed.get("line", ""),

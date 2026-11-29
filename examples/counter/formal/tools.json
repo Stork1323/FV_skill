@@ -1,7 +1,15 @@
 {
   "schema_version": "1.0",
-  "default": "symbiyosys",
+  "default": "q3aformal",
   "backends": {
+    "q3aformal": {
+      "kind": "q3aformal",
+      "description": "Q3AFORMAL manifest-driven formal verification (default)",
+      "executable": "q3aformal-sourcecheck",
+      "engine": "pdr",
+      "profile": "Q3A-P0-R0.9.1",
+      "timeout_s": 300
+    },
     "symbiyosys": {
       "kind": "symbiyosys",
       "description": "SymbiYosys (sby) with the smtbmc engine",

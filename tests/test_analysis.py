@@ -1,0 +1,250 @@
+"""Spec-analysis flow: inventory, validation, per-target build, reports, approval, run."""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1]
+SCRIPTS = SKILL / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from fv_analysis import inventory, validate  # noqa: E402
+from fv_common import load_manifest  # noqa: E402
+
+COUNTER = SKILL / "examples" / "counter"
+HAS_YOSYS = shutil.which("yosys") is not None
+
+
+def _cli(*args: str, env: dict | None = None) -> tuple[int, str, str]:
+    e = os.environ.copy()
+    e.pop("FV_ALLOW_MISSING_SVA_APPROVAL", None)
+    if env:
+        e.update(env)
+    p = subprocess.run([sys.executable, str(SCRIPTS / "fv.py"), *args], cwd=str(SKILL),
+                       capture_output=True, text=True, env=e)
+    return p.returncode, p.stdout, p.stderr
+
+
+def _project(tmp: Path) -> Path:
+    project = tmp / "counter"
+    shutil.copytree(COUNTER / "spec", project / "spec")
+    shutil.copytree(COUNTER / "src", project / "src")
+    rc, out, err = _cli("init", "--project", str(project), "--top", "counter",
+                        "--spec", str(project / "spec" / "spec.md"),
+                        "--rtl", str(project / "src" / "rtl" / "filelist.f"))
+    assert rc == 0, out + err
+    d = json.loads((project / "formal" / "design.json").read_text())
+    d.setdefault("formal", {})["backend"] = "yosys"
+    d["formal"]["depth"] = 20
+    (project / "formal" / "design.json").write_text(json.dumps(d, indent=2))
+    return project
+
+
+def _analysis(project: Path) -> dict:
+    spec = (project / "spec" / "spec.md").read_text().splitlines()
+    clk = {"signal": "i_clk", "edge": "posedge"}
+    rst = {"signal": "i_rst_n", "active": "low", "kind": "async", "cycles": 2}
+    return {
+        "schema_version": "2.0",
+        "design": {"name": "counter", "top": "counter", "spec": "spec/spec.md"},
+        "targets": [{"id": "counter", "module": "counter", "clock": clk, "reset": rst,
+                     "parameters": {"WIDTH": 4}, "depth": 20,
+                     "models": [{"name": "m_q", "width": 4, "reset_value": "0",
+                                 "next": "i_inc ? m_q + 4'd1 : m_q",
+                                 "description": "spec count: +1 per enabled edge, wrapping"}],
+                     "description": "the whole counter"}],
+        "items": [
+            {"id": "SP-RST", "kind": "statement", "spec_ids": [], "feature": "F01",
+             "source": "L37", "quote": "While `i_rst_n` is low, `q` shall be `4'b0000`.",
+             "statement": "reset value", "verdict": "formalizable", "reason_class": "behavioral",
+             "reason": "q is a port and its reset value is stated.", "target": "counter",
+             "properties": [{"id": "PRP-RST-01", "kind": "reset_value", "role": "assert",
+                             "title": "q is zero in reset", "expr": "q == 4'd0"}]},
+            {"id": "SP-INC", "kind": "statement", "spec_ids": [], "feature": "F02",
+             "source": "L44-L48", "quote": spec[43].strip(), "statement": "count and wrap",
+             "verdict": "formalizable", "reason_class": "behavioral",
+             "reason": "q follows the spec counting model, including the wrap.", "target": "counter",
+             "properties": [{"id": "PRP-INC-01", "kind": "always", "role": "assert",
+                             "title": "q equals the spec count model", "expr": "q == m_q"},
+                            {"id": "COV-INC-01", "kind": "cover", "role": "cover",
+                             "title": "the wrap is reachable", "expr": "i_inc && q == 4'd15"}]},
+            {"id": "SP-WIDTH", "kind": "statement", "spec_ids": [], "feature": "F01",
+             "source": "L56", "quote": "The counter output `q` shall be `WIDTH` bits wide.",
+             "statement": "width", "verdict": "not_formalizable", "reason_class": "structural",
+             "reason": "port width is an elaboration fact, checked by the interface."},
+            {"id": "F02", "kind": "feature", "spec_ids": [], "feature": "F02", "source": "L14",
+             "quote": "Increment enable with wrap from the maximum value to zero",
+             "statement": "counting", "verdict": "formalizable", "reason_class": "behavioral",
+             "reason": "checked through the counting model properties.", "covered_by": ["PRP-INC-01"]},
+        ],
+    }
+
+
+class InventoryTests(unittest.TestCase):
+    def test_defined_ids_invariants_and_normative_lines(self) -> None:
+        spec = "\n".join([
+            "# Spec", "## Requirements", "| ID | Text |", "|---|---|",
+            "| REQ-A-001 | The block shall count. |", "| FEAT-002 | Counting |",
+            "## 5.4 Invariants", "- Occupancy never exceeds four.",
+            "## Text", "The output shall be low after reset.", "A plain sentence.",
+        ])
+        inv = {p["id"]: p for p in inventory(spec)}
+        self.assertEqual(inv["REQ-A-001"]["class"], "defined")
+        self.assertEqual(inv["FEAT-002"]["kind"], "feature")
+        self.assertIn("INV-L8", inv)
+        self.assertIn("NS-L10", inv)
+        self.assertNotIn("NS-L11", inv)
+
+
+@unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
+class AnalysisFlowTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.project = _project(Path(self.tmp.name))
+        self.design = str(self.project / "formal" / "design.json")
+        self.apath = self.project / "formal" / "spec" / "spec_analysis.json"
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_init_writes_scaffold_and_inventory(self) -> None:
+        self.assertTrue(self.apath.is_file())
+        self.assertTrue((self.project / "formal" / "spec" / "spec_points.md").is_file())
+        self.assertFalse((self.project / "formal" / "spec" / "requirements.md").exists())
+        mods = json.loads((self.project / "formal" / "spec" / "rtl_modules.json").read_text())
+        self.assertEqual(mods["modules"][0]["module"], "counter")
+
+    def test_validation_errors(self) -> None:
+        doc = _analysis(self.project)
+        doc["items"][0]["quote"] = "While reset is low q is zero"   # not verbatim
+        doc["items"][2]["verdict"] = "partially_formalizable"       # partial without properties/missing
+        doc["items"][2]["reason_class"] = "ambiguous"
+        doc["items"][3]["covered_by"] = ["PRP-NOPE"]
+        res, _ = validate(load_manifest(self.design), doc)
+        codes = {e["code"] for e in res.errors}
+        self.assertIn("QUOTE", codes)
+        self.assertIn("MISSING", codes)
+        self.assertIn("PROPERTIES", codes)
+        self.assertIn("COVERED_BY", codes)
+
+    def test_inventory_error_for_unanalyzed_defined_point(self) -> None:
+        spec = self.project / "spec" / "spec.md"
+        spec.write_text(spec.read_text() + "\n| REQ-X-001 | The counter shall never skip. |\n")
+        res, _ = validate(load_manifest(self.design), _analysis(self.project))
+        self.assertIn("INVENTORY", {e["code"] for e in res.errors})
+
+    def test_analyze_builds_target_reports_and_runs(self) -> None:
+        self.apath.write_text(json.dumps(_analysis(self.project), indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design, "--run", "--backend", "yosys")
+        self.assertEqual(rc, 0, out + err)
+        rep = self.project / "formal" / "reports"
+        f = json.loads((rep / "formalizability.json").read_text())
+        self.assertEqual(f["summary"]["by_verdict"], {"formalizable": 3, "not_formalizable": 1})
+        rows = {r["id"]: r for r in f["items"]}
+        self.assertIn(rows["SP-INC"]["status"], ("PROVEN", "BMC_PASS"))
+        self.assertEqual(rows["F02"]["covered_by"], ["PRP-INC-01"])
+        cat = json.loads((rep / "sva_catalog.json").read_text())
+        by = {p["id"]: p for p in cat["properties"]}
+        self.assertIn("assert property", by["PRP-INC-01"]["sva"])
+        self.assertIn("m_q", (rep / "sva_catalog.md").read_text())
+        md = (rep / "formalizability.md").read_text()
+        self.assertIn("Pre-review formal run", md)
+        self.assertTrue((self.project / "formal" / "targets" / "counter" / "formal" / "schemas"
+                         / "formal_contract.json").is_file())
+
+    def test_failing_property_is_listed_as_finding(self) -> None:
+        doc = _analysis(self.project)
+        doc["items"][1]["properties"][0]["expr"] = "q != 4'd3"   # false: q reaches 3
+        doc["items"][1]["findings"] = [{"property": "PRP-INC-01", "owner": "rtl",
+                                        "finding": "demonstration finding"}]
+        self.apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design, "--run", "--backend", "yosys")
+        md = (self.project / "formal" / "reports" / "formalizability.md").read_text()
+        self.assertIn("## Findings", md)
+        self.assertIn("demonstration finding", md)
+
+    def test_approval_and_ordered_run(self) -> None:
+        self.apath.write_text(json.dumps(_analysis(self.project), indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design)
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = _cli("all", "--design", self.design, "--backend", "yosys")
+        self.assertNotEqual(rc, 0)          # not approved yet
+        rc, dig, err = _cli("approve-sva", "--design", self.design, "--print-digest")
+        self.assertEqual(rc, 0, err)
+        rc, out, err = _cli("approve-sva", "--design", self.design, "--reviewer", "Jane",
+                            "--confirm", dig.strip()[:12])
+        self.assertEqual(rc, 0, out + err)
+        rc, out, err = _cli("all", "--design", self.design, "--backend", "yosys")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("pipeline: PASS", out)
+
+
+@unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
+class BlackboxTests(unittest.TestCase):
+    def test_target_with_undefined_cell_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            project = _project(Path(tmp))
+            rtl = project / "src" / "rtl"
+            src = (rtl / "counter.sv").read_text()
+            src = src.replace("endmodule", "  LIB_CELL_SYNC u_cell (.D(i_inc), .Q());\nendmodule")
+            (rtl / "counter.sv").write_text(src)
+            design = str(project / "formal" / "design.json")
+            res, _ = validate(load_manifest(design), _analysis(project))
+            self.assertIn("BLACKBOX", {e["code"] for e in res.errors}, res.errors)
+
+
+if __name__ == "__main__":
+    unittest.main()
+
+
+@unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
+class OutputDirectoryTests(unittest.TestCase):
+    def _copy_inputs(self, tmp: Path) -> None:
+        shutil.copytree(COUNTER / "spec", tmp / "spec")
+        shutil.copytree(COUNTER / "src", tmp / "src")
+
+    def test_init_without_project_uses_the_current_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self._copy_inputs(tmp)
+            run = tmp / "run"
+            run.mkdir()
+            p = subprocess.run([sys.executable, str(SCRIPTS / "fv.py"), "init", "--top", "counter",
+                                "--spec", "../spec/spec.md", "--rtl", "../src/rtl/filelist.f"],
+                               cwd=str(run), capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertTrue((run / "formal" / "design.json").is_file())
+            self.assertTrue((run / "formal" / "spec" / "spec_points.md").is_file())
+            self.assertIn("current directory", p.stdout)
+
+    def test_out_dir_receives_every_generated_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            self._copy_inputs(tmp)
+            proj, outs = tmp / "proj", tmp / "outs"
+            rc, out, err = _cli("init", "--project", str(proj), "--out-dir", str(outs), "--top", "counter",
+                                "--spec", str(tmp / "spec" / "spec.md"),
+                                "--rtl", str(tmp / "src" / "rtl" / "filelist.f"))
+            self.assertEqual(rc, 0, out + err)
+            files = sorted(str(f.relative_to(proj)) for f in proj.rglob("*") if f.is_file())
+            self.assertEqual(files, ["formal/design.json", "formal/spec/spec_analysis.json",
+                                     "formal/tools.json"])
+            design = proj / "formal" / "design.json"
+            d = json.loads(design.read_text())
+            d.setdefault("formal", {})["depth"] = 20
+            design.write_text(json.dumps(d, indent=2))
+            (proj / "formal" / "spec" / "spec_analysis.json").write_text(json.dumps(_analysis(tmp), indent=2))
+            rc, out, err = _cli("analyze", "--design", str(design))
+            self.assertEqual(rc, 0, out + err)
+            self.assertTrue((outs / "formal" / "reports" / "formalizability.md").is_file())
+            self.assertTrue((outs / "formal" / "reports" / "sva_catalog.md").is_file())
+            self.assertTrue((outs / "formal" / "targets" / "counter" / "formal" / "design.json").is_file())
+            self.assertFalse((proj / "formal" / "reports").exists())
+            self.assertFalse((proj / "formal" / "targets").exists())

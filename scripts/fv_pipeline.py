@@ -229,8 +229,11 @@ def sva_digest(manifest: dict[str, Any]) -> dict[str, str]:
     files: dict[str, str] = {}
     for raw in gen_manifest.get("generated_files") or []:
         p = (root / str(raw)).resolve()
-        if p.is_file():
-            files[str(raw)] = sha256_file(p)
+        if not p.is_file():
+            # A missing generated file must not silently drop out of the digest.
+            raise FvError(f"generated SVA file listed in fv_manifest.json is missing: {raw}; "
+                          "re-run render")
+        files[str(raw)] = sha256_file(p)
     # Include manifest itself.
     files[rel_to(root, manifest_path)] = sha256_file(manifest_path)
 
@@ -262,12 +265,14 @@ def check_sva_approval(manifest: dict[str, Any], strict: bool = False) -> dict[s
     artifacts.
     """
     import os
-    if os.environ.get("FV_ALLOW_MISSING_SVA_APPROVAL") == "1":
-        return {"approved": True, "reviewer": "TEST_BYPASS", "reviewed_at": "",
-                "sva_digest": "", "test_bypass": True}
     root = project_root(manifest)
     spec_dir = Path(manifest["_paths"].get("spec_dir", root / "formal" / "spec"))
     approval_path = spec_dir / "sva_approval.json"
+    if not approval_path.is_file() and os.environ.get("FV_ALLOW_MISSING_SVA_APPROVAL") == "1":
+        # Test-only bypass.  Results produced this way are never signoff-ready
+        # (compute_signoff blocks on `sva_approval_bypassed`).
+        return {"approved": False, "reviewer": "TEST_BYPASS", "reviewed_at": "",
+                "sva_digest": "", "test_bypass": True}
     if not approval_path.is_file():
         raise FvError(
             "COMPULSORY HUMAN GATE: missing SVA/properties approval. "
@@ -365,6 +370,18 @@ def run(manifest: dict[str, Any], *, contract: str | Path | None = None,
     from fv_rules import ensure_consistent as ensure_rules_consistent
     from fv_run import run_all
 
+    # -- backend preflight --------------------------------------------------------------------
+    # Fail fast, before any LLM-authored artifact is consumed, when the selected
+    # backend (Q3AFORMAL by default) cannot run.  BackendUnavailable is a user
+    # decision: it propagates to the CLI (exit 3) instead of becoming a failed step.
+    from fv_tools import BackendUnavailable, backend_name, ensure_runnable, load_tools
+    tools_cfg = load_tools(manifest)
+    try:
+        ensure_runnable(manifest, tools_cfg, backend_name(manifest, tools_cfg, backend))
+    except BackendUnavailable:
+        record(manifest, "run", status="failed", extra={"reason": "backend unavailable"})
+        raise
+
     # -- rules --------------------------------------------------------------------------------
     if not quiet:
         print("pipeline: rules")
@@ -416,10 +433,19 @@ def run(manifest: dict[str, Any], *, contract: str | Path | None = None,
     from fv_questions import collect as collect_questions
     questions = collect_questions(manifest, bundle=extraction, contract={})
     if (questions.get("summary") or {}).get("blocking", 0):
+        try:
+            from fv_handoff import build as build_handoff, write as write_handoff_doc
+            from fv_questions import write_questions
+            write_questions(manifest, questions)
+            write_handoff_doc(manifest, build_handoff(manifest, questions, None, None))
+        except Exception:
+            pass
         return _fail(
             manifest, "extract",
             f"{questions['summary']['blocking']} blocking clarification question(s) are "
-            "open; answer them in formal/spec/answers.json or mark them non-blocking",
+            "open. formal-sva must not answer them: hand formal/reports/handoff.md to the "
+            "spec/RTL owner (human engineer or spec/RTL-generation skill) and re-run after "
+            "they update the spec or formal/spec/answers.json",
             {"questions": questions.get("artifacts") or {}})
 
     # Extraction approval is no longer a compulsory gate; generated SVA/properties
@@ -441,7 +467,24 @@ def run(manifest: dict[str, Any], *, contract: str | Path | None = None,
         messages = [str(e) for e in validation.errors]
         return _fail(manifest, "contract", "contract validation failed",
                      {"errors": messages})
+    # Functional-correctness gate: every mandatory feature with clear temporal
+    # requirements must be checked by at least one assertion.
+    from fv_coverage import contract_gaps
+    gaps = contract_gaps(_bundle or {}, _contract or {})
+    gap_errors = [g for g in gaps if g.get("severity") == "error"]
+    if gap_errors:
+        try:
+            from fv_handoff import build as build_handoff, write as write_handoff_doc
+            write_handoff_doc(manifest, build_handoff(manifest, questions, None, gaps,
+                                                      (_bundle or {}).get("domains") or {}))
+        except Exception:
+            pass
+        return _fail(manifest, "contract",
+                     "the contract does not check every mandatory feature "
+                     "(see formal/reports/handoff.md)",
+                     {"errors": [g["message"] for g in gap_errors]})
     record(manifest, "contract", extra={
+        "feature_gaps": [g["code"] + ":" + str(g.get("feature")) for g in gaps],
         "warnings": len(validation.warnings),
         "stats": validation.stats,
     })
@@ -492,7 +535,11 @@ def run(manifest: dict[str, Any], *, contract: str | Path | None = None,
             manifest, Path(contract) if contract else None, depth, timeout_s,
             jobs, induction, quiet=quiet, with_review=False,
             backend_override=backend)
+    except BackendUnavailable:
+        raise
     except FvError as exc:
+        if str(exc).startswith("BACKEND_UNAVAILABLE"):
+            raise
         return _fail(manifest, "run", str(exc))
     record(manifest, "run", status="ok" if results["summary"]["overall"] == "PASS" else "failed",
            extra={"summary": results["summary"]})

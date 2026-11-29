@@ -127,7 +127,7 @@ def review(manifest: dict[str, Any], results: dict[str, Any] | None = None,
                 "Replace the constant with a signal-based environment rule or remove it.", p)
     for p in covers:
         run = run_props.get(str(p.get("id"))) or {}
-        if run.get("status") == "UNREACHABLE":
+        if run.get("status") in ("UNREACHABLE", "NOT_REACHED_WITHIN_BOUND", "PROVEN_UNREACHABLE"):
             add("COVER_UNREACHABLE", "warning", "coverage",
                 f"cover {p.get('id')} was not reachable within depth "
                 f"{run.get('depth')}.",
@@ -147,15 +147,25 @@ def review(manifest: dict[str, Any], results: dict[str, Any] | None = None,
         kind = p.get("kind")
         trigger = p.get("trigger")
         guard = p.get("when")
-        if kind in ("next", "response", "stability") and trigger:
-            if _norm(trigger) not in cover_exprs:
-                add("TRIGGER_UNCOVERED", "warning", "coverage",
-                    f"{p.get('id')} asserts a trigger but no cover reaches that trigger.",
-                    "Add a cover property with the same trigger; otherwise a bounded "
-                    "pass may be vacuous.", p)
-        if kind == "always" and guard and _norm(guard) not in cover_exprs:
+        act = run.get("activation") or {}
+        act_status = act.get("status")
+        if run.get("status") == "VACUOUS_PASS" or act_status == "UNREACHABLE":
+            add("ASSERTION_VACUOUS", "error", "coverage",
+                f"{p.get('id')} passed vacuously: its trigger/guard "
+                f"`{act.get('condition') or trigger or guard}` is never reached.",
+                "Check assumptions, reset and depth; if the scenario is legal per the spec, "
+                "hand it to the RTL owner. Never weaken the assertion to hide it.", p)
+        elif act_status == "WITNESSED" or act_status == "UNCONDITIONAL":
+            pass
+        elif kind in ("next", "response", "stability") and trigger:
+            add("TRIGGER_UNCOVERED", "warning", "coverage",
+                f"{p.get('id')} asserts a trigger but no witness shows the trigger is reached"
+                + (f" ({act.get('note')})" if act.get("note") else "") + ".",
+                "Raise the depth until the auto activation cover is reached, or add a "
+                "cover with the same trigger; otherwise the pass may be vacuous.", p)
+        elif kind == "always" and guard:
             add("GUARD_UNCOVERED", "warning", "coverage",
-                f"{p.get('id')} is guarded by `{guard}` but no cover reaches the guard.",
+                f"{p.get('id')} is guarded by `{guard}` but no witness reaches the guard.",
                 "Add a cover for the guard so the assertion is demonstrated to run.", p)
         for key in ("expr", "trigger", "response"):
             value = p.get(key)
@@ -190,6 +200,15 @@ def review(manifest: dict[str, Any], results: dict[str, Any] | None = None,
             "no assertion was proved by induction; every assertion is BMC-bounded.",
             "Increase depth, add invariants, or accept the bounded result explicitly "
             "in the report.")
+    for f in (results.get("feature_correctness") or {}).get("features") or []:
+        if f.get("verdict") == "DEMONSTRATED":
+            continue
+        add("FEATURE_NOT_DEMONSTRATED", "error" if f.get("blocking") else "warning",
+            "coverage",
+            f"feature {f.get('id')} ({f.get('class') or ''}) is {f.get('verdict')}: "
+            + "; ".join(f.get("reasons") or []),
+            "Close the listed gaps, or report them in formal/reports/handoff.md to the "
+            "spec/RTL owner; never mark the feature done without activated checks.")
     if not covers:
         add("COVERAGE_NONE", "warning", "coverage",
             "the contract has no cover property.",

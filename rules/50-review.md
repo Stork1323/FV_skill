@@ -1,20 +1,22 @@
 # Review rules
 
 Run the review after every verification run, before signoff. `fv.py run`
-performs it automatically; `fv.py pipeline` never skips it.
+performs it automatically, and `fv.py pipeline` never skips it.
 
-1. A `VACUOUS` assumption is an error: the environment never satisfies it, so
-   every proof under it is suspect.
-2. An `UNREACHABLE` cover is a warning: the scenario is either illegal or the
-   depth/stimulus is insufficient.
-3. An assertion whose trigger has no matching cover is a warning: a bounded
-   pass may be vacuous. Add a cover for the trigger.
-4. A constant assertion is an error. A constant guard or assumption is a
-   warning.
-5. Duplicate properties are warnings. Keep one, or make both trace to distinct
-   requirements.
-6. A generated monitor that still contains a parameter name is a generation
-   error; re-render and report a skill bug if it persists.
-7. `BOUNDED_ONLY` is informational, but a signoff report must state it.
-8. The review never changes the verification result. It adds actionable
-   findings for the verification engineer.
+1. `CONSTRAINT_UNSAT` (a `VACUOUS` assumption) and `ASSERTION_VACUOUS` (a
+   `VACUOUS_PASS`) are errors: the proofs they touch demonstrate nothing.
+2. `FEATURE_NOT_DEMONSTRATED` is an error for a Mandatory feature that is
+   `FAILING`, `BLOCKED_BY_QUESTION`, `NOT_CHECKED` or `NOT_EXERCISED`, and a
+   warning otherwise.
+3. A cover that is not reached is a warning: either the scenario is illegal or
+   the depth/stimulus is insufficient.
+4. An assertion whose trigger or guard has no witness is a warning
+   (`TRIGGER_UNCOVERED`/`GUARD_UNCOVERED`), and blocks signoff as
+   `activation: UNCHECKED`.
+5. A constant assertion is an error. A constant guard or assumption is a
+   warning. Duplicates are warnings.
+6. A generated file with a leftover parameter or raw temporal syntax is a
+   generation error; report it as a skill bug if it persists.
+7. `BOUNDED_ONLY` is informational, but the signoff report must state it.
+8. The review never changes a verification status. It adds findings with an
+   owner and an action, which also appear in `formal/reports/handoff.md`.

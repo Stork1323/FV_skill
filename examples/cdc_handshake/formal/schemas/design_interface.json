@@ -1,0 +1,126 @@
+{
+  "schema_version": "1.0",
+  "top": "cdc_handshake",
+  "top_source": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/cdc_handshake/src/rtl/cdc_handshake.sv",
+  "parameters": {
+    "W": 4
+  },
+  "localparams": {},
+  "unresolved_constants": [],
+  "ports": [
+    {
+      "name": "clk_a",
+      "direction": "input",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "rst_a_n",
+      "direction": "input",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "clk_b",
+      "direction": "input",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "rst_b",
+      "direction": "input",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "i_send",
+      "direction": "input",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "i_data",
+      "direction": "input",
+      "signed": false,
+      "width": 4,
+      "dims": [
+        "[3:0]"
+      ],
+      "ndims": 1,
+      "resolved": true,
+      "source_dims": [
+        "[W-1:0]"
+      ],
+      "unpacked_dims": []
+    },
+    {
+      "name": "o_busy",
+      "direction": "output",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "o_valid",
+      "direction": "output",
+      "signed": false,
+      "width": 1,
+      "dims": [],
+      "ndims": 0,
+      "resolved": true,
+      "source_dims": [],
+      "unpacked_dims": []
+    },
+    {
+      "name": "o_data",
+      "direction": "output",
+      "signed": false,
+      "width": 4,
+      "dims": [
+        "[3:0]"
+      ],
+      "ndims": 1,
+      "resolved": true,
+      "source_dims": [
+        "[W-1:0]"
+      ],
+      "unpacked_dims": []
+    }
+  ],
+  "sources": [
+    "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/cdc_handshake/src/rtl/cdc_handshake.sv"
+  ],
+  "include_dirs": [],
+  "defines": [],
+  "yosys_json": "/Users/nguyendactam/Working/Formal_verification/skills/formal-sva/examples/cdc_handshake/formal/schemas/design_interface.yosys.json",
+  "port_count": 9
+}

@@ -1,0 +1,33 @@
+{
+  "schema_version": "1.0",
+  "generated_at": "2026-11-29T07:33:13+00:00",
+  "design": {
+    "name": "cdc_handshake",
+    "top": "cdc_handshake",
+    "spec": "spec/spec.md",
+    "spec_sha256": "a2f732923506b488d42bd2cf5dec552c4121920a2df07b9432b66b05c4d77972",
+    "extraction": "formal/spec/requirements.md",
+    "extraction_sha256": "40ec70d816e51fa1a1e2c875da4f187b58ed8908159eb6e0ab94ae5b7bfc1664",
+    "design": "formal/design.json",
+    "rules_sha256": ""
+  },
+  "overall": "CLEAR",
+  "summary": {
+    "open": 0,
+    "answered": 0,
+    "blocking": 0,
+    "by_owner": {}
+  },
+  "questions": [],
+  "answers_file": "formal/spec/answers.json",
+  "inputs": {
+    "requirements": "formal/spec/requirements.md",
+    "requirements_sha256": "40ec70d816e51fa1a1e2c875da4f187b58ed8908159eb6e0ab94ae5b7bfc1664",
+    "contract_sha256": "db53570111a1a54c5c79061934b9bd5ad18d4c013f3570636359e7ba7f609417",
+    "spec_sha256": ""
+  },
+  "artifacts": {
+    "questions_json": "formal/reports/questions.json",
+    "questions_md": "formal/reports/questions.md"
+  }
+}

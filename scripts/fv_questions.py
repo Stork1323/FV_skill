@@ -10,6 +10,7 @@ files.
 
 from __future__ import annotations
 
+import hashlib
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -29,6 +30,38 @@ QUESTIONS_SCHEMA_VERSION = "1.0"
 UNCERTAIN_WORDS = ("ambig", "unclear", "not specified", "undefined", "tbd",
                    "missing", "unknown", "conflict", "incomplete", "assume",
                    "not documented", "open issue")
+
+
+# The formal-sva agent reports ambiguity; it never resolves it.  Answers signed
+# by the verification agent itself are rejected.
+FORBIDDEN_ANSWERERS = {"formal-sva", "formal_sva", "formal-sva-agent", "formal_sva_agent",
+                       "fv_agent", "fv.py", "verification_agent"}
+
+
+def question_sha256(rid: str, question: str) -> str:
+    """Bind an answer to the exact question text (IDs are positional)."""
+    return hashlib.sha256(f"{rid}\n{question.strip()}".encode("utf-8")).hexdigest()
+
+
+def _answer_problem(answer: Any, rid: str, question: str) -> str:
+    """Return why an answer cannot be accepted, or '' when it is valid."""
+    if not isinstance(answer, dict):
+        return "answer entry must be a JSON object"
+    if str(answer.get("status") or "answered") != "answered":
+        return f"answer status is {answer.get('status')!r}"
+    if not str(answer.get("answer") or "").strip():
+        return "answer text is empty"
+    who = str(answer.get("answered_by") or "").strip()
+    if not who:
+        return "answered_by is missing (name the human engineer or the spec/RTL skill that answered)"
+    if who.lower() in FORBIDDEN_ANSWERERS:
+        return f"answered_by {who!r} is the verification agent; formal-sva must not answer its own questions"
+    bound = str(answer.get("question_sha256") or "")
+    if not bound:
+        return "answer is not bound to the question (missing question_sha256)"
+    if bound != question_sha256(rid, question):
+        return "question text changed since it was answered (question_sha256 mismatch)"
+    return ""
 
 
 def _now() -> str:
@@ -77,8 +110,13 @@ def collect(manifest: dict[str, Any], bundle: dict[str, Any] | None = None,
             blocking: bool, evidence: str, suggested: str = "") -> None:
         index = 1 + sum(1 for q in questions if q["requirement"] == rid)
         qid = f"Q-{rid}-{index:02d}"
-        answer = answers.get(qid) or {}
-        status = "answered" if answer.get("status", "answered" if answer.get("answer") else "open") == "answered" else "open"
+        raw = answers.get(qid)
+        problem = _answer_problem(raw, rid, question) if raw is not None else ""
+        status = "answered" if raw is not None and not problem else "open"
+        answer = raw if isinstance(raw, dict) else {}
+        why = f"requirement clarity is {clarity}"
+        if problem:
+            why += f"; answer rejected: {problem}"
         questions.append({
             "id": qid,
             "requirement": rid,
@@ -87,12 +125,15 @@ def collect(manifest: dict[str, Any], bundle: dict[str, Any] | None = None,
             "category": clarity,
             "owner": owner or "spec_agent",
             "question": question,
-            "why": f"requirement clarity is {clarity}",
+            "question_sha256": question_sha256(rid, question),
+            "why": why,
             "evidence": evidence,
             "suggested_answer": suggested,
             "status": status,
-            "answer": answer.get("answer") if isinstance(answer, dict) else None,
-            "answered_at": answer.get("answered_at") if isinstance(answer, dict) else None,
+            "answer": answer.get("answer") if status == "answered" else None,
+            "answered_by": answer.get("answered_by") if status == "answered" else None,
+            "answered_at": answer.get("answered_at") if status == "answered" else None,
+            "answer_rejected": problem or None,
         })
 
     spec_sha = ((bundle.get("sources") or {}).get("spec_markdown") or {}).get("sha256") or ""
@@ -200,6 +241,7 @@ def markdown(doc: dict[str, Any]) -> str:
             lines.append("")
             lines.append(f"- **Owner:** {q['owner']}")
             lines.append(f"- **Why it is open:** {q['why']}")
+            lines.append(f"- **question_sha256:** `{q.get('question_sha256')}`")
             lines.append(f"- **Evidence:** {_md(q['evidence'])}")
             if q.get("suggested_answer"):
                 lines.append(f"- **Suggested answer:** {_md(q['suggested_answer'])}")
@@ -218,6 +260,8 @@ def markdown(doc: dict[str, Any]) -> str:
         lines.append("")
     lines.append("## How to answer")
     lines.append("")
+    lines.append("**The formal-sva agent must not self-answer or guess.** A human engineer or the spec/RTL generation skill should resolve these questions.")
+    lines.append("")
     lines.append("Write `formal/spec/answers.json`:")
     lines.append("")
     lines.append("```json")
@@ -227,7 +271,8 @@ def markdown(doc: dict[str, Any]) -> str:
             "Q-REQ-002-01": {
                 "status": "answered",
                 "answer": "The counter is free-running; no pause input exists.",
-                "owner": "spec_agent",
+                "answered_by": "<human engineer name, or the spec/RTL generation skill id>",
+                "question_sha256": "<question_sha256 of this question in questions.json>",
                 "spec_sha256": "<sha256 from questions.json inputs.spec_sha256>",
                 "answered_at": "2026-01-01T00:00:00+00:00",
             }
@@ -235,7 +280,11 @@ def markdown(doc: dict[str, Any]) -> str:
     }, indent=2))
     lines.append("```")
     lines.append("")
-    lines.append("Answers tied to an old `spec_sha256` are treated as stale when the spec changes.")
+    lines.append("An answer is accepted only with non-empty `answer`, an `answered_by` that is not "
+                 "the formal-sva agent, and the question's `question_sha256` (so a reworded or "
+                 "renumbered question is never silently re-answered). Answers tied to an old "
+                 "`spec_sha256` are treated as stale when the spec changes. Prefer fixing the "
+                 "spec itself; re-run extraction afterwards.")
     lines.append("")
     return "\n".join(lines)
 
