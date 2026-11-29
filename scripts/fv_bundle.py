@@ -262,9 +262,12 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
     # Structural clock/reset-domain analysis: port domains for the contract
     # validator and a CDC report.  Best effort: a failure is reported, not fatal.
     domains: dict[str, Any] = {}
+    from fv_tools import BackendUnavailable
     try:
         from fv_domains import analyze as analyze_domains
         domains = analyze_domains(manifest)
+    except BackendUnavailable:
+        raise
     except Exception as exc:  # noqa: BLE001
         eprint(f"warning: clock/reset-domain analysis failed: {exc}")
     from fv_rules import rules_hash
@@ -292,8 +295,11 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
             "localparams": interface.get("localparams") or {},
             "unresolved_constants": interface.get("unresolved_constants") or [],
             "signal_domains": domains.get("signal_domains") or {},
+            "frontend": interface.get("frontend") or "yosys",
+            "blackboxes": interface.get("blackboxes") or [],
         },
         "domains": ({
+            "frontend": domains.get("frontend") or {},
             "clocks": [{k: c.get(k) for k in ("name", "signal", "edge", "kind", "flops",
                                                "source_domain") if c.get(k) is not None}
                        for c in domains.get("clocks") or []],
@@ -363,7 +369,11 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 rtl: str | Path | None = None,
                 sources: list[str] | None = None,
                 legacy_extraction: bool = False,
-                output_dir: str | Path | None = None) -> Path:
+                output_dir: str | Path | None = None,
+                frontend: str | None = None) -> Path:
+    from fv_tools import FRONTENDS, BackendUnavailable
+    if frontend and frontend not in FRONTENDS:
+        raise FvError(f"unknown RTL frontend {frontend!r}; choose one of: {', '.join(FRONTENDS)}")
     project = Path(project).expanduser().resolve()
     manifest_path = project / "formal" / "design.json"
     if manifest_path.exists() and not force:
@@ -452,7 +462,7 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
         },
         "clock": {"signal": clock or "i_clk", "edge": "posedge"},
         "reset": {"signal": reset or "i_rst_n", "active": "low", "kind": "async"},
-        "formal": dict(),
+        "formal": {"frontend": frontend} if frontend else dict(),
     }
     if filelist:
         provisional["rtl"] = {"filelist": filelist}
@@ -480,6 +490,8 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 tmp_manifest = {**provisional, "_root": str(project), "_path": str(manifest_path),
                                 "_paths": {"build": str(_out / "formal" / "build")}}
                 suggested = suggested_design(analyze_module(netlist(tmp_manifest)))
+            except BackendUnavailable:
+                raise
             except Exception as exc:  # noqa: BLE001
                 eprint(f"warning: structural clock/reset inference failed: {exc}")
             if not clock and suggested.get("clock"):
@@ -509,6 +521,8 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 else:
                     provisional["reset"] = {"signal": reset or "i_rst_n", "active": "low",
                                             "kind": "unknown", "inferred": True}
+        except BackendUnavailable:
+            raise
         except FvError as exc:
             eprint(f"warning: could not infer clock/reset: {exc}")
             provisional["clock"] = {"signal": clock or "i_clk", "edge": "posedge", "inferred": True}
@@ -521,6 +535,8 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
         except ValueError:
             provisional["output_dir"] = str(out)
     provisional["formal"] = dict(DEFAULT_FORMAL)
+    if frontend:
+        provisional["formal"]["frontend"] = frontend
     provisional["formal"]["reset_cycles"] = (provisional.get("reset") or {}).get("cycles", 2)
     write_json(manifest_path, provisional)
     manifest = load_manifest(manifest_path)

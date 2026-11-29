@@ -1,7 +1,10 @@
 """Structural clock/reset-domain analysis and clock-domain-crossing (CDC) report.
 
-From the elaborated, flattened Yosys netlist this module derives, without any
-LLM input:
+From the elaborated, flattened register graph this module derives, without any
+LLM input.  The graph comes from the RTL frontend: Q3AFORMAL by default
+(``fv_q3a_frontend.netlist``: elaboration + structural dataflow, cross-checked
+with Q3AFORMAL's event schedule) or Yosys (``proc; flatten``) when
+``formal.frontend`` is ``yosys``.  Both produce the same Yosys-JSON shape:
 
 * every clock: a top-level input that drives a flip-flop clock pin (through
   buffers/inverters), with its edge(s) and flop count; clocks produced by logic
@@ -23,6 +26,7 @@ coherency; it tells the engineer (and the handoff report) where to look.
 
 from __future__ import annotations
 
+import re
 from collections import defaultdict, deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,7 +79,17 @@ def _param_int(value: Any, default: int = 1) -> int:
 
 def netlist(manifest: dict[str, Any], out_json: Path | None = None,
             timeout_s: int = 300) -> dict[str, Any]:
-    """Elaborate and flatten the RTL; return the top module's Yosys JSON."""
+    """Flattened register graph of the top, from the configured RTL frontend."""
+    from fv_tools import frontend_name
+    if frontend_name(manifest) == "q3aformal":
+        from fv_q3a_frontend import netlist as q3a_netlist
+        return q3a_netlist(manifest)
+    return yosys_netlist(manifest, out_json, timeout_s)
+
+
+def yosys_netlist(manifest: dict[str, Any], out_json: Path | None = None,
+                  timeout_s: int = 300) -> dict[str, Any]:
+    """Elaborate and flatten the RTL with Yosys; return the top module's Yosys JSON."""
     top = manifest.get("top")
     if not top:
         raise FvError("design manifest has no `top` module")
@@ -104,6 +118,7 @@ def netlist(manifest: dict[str, Any], out_json: Path | None = None,
     mod = (data.get("modules") or {}).get(top)
     if not mod:
         raise FvError(f"Yosys netlist has no module {top!r}")
+    mod.setdefault("attributes", {})["frontend"] = "yosys"
     return mod
 
 
@@ -216,9 +231,10 @@ def _ff_info(net: _Net, cname: str) -> dict[str, Any]:
     info: dict[str, Any] = {"cell": cname, "type": ctype,
                             "src": (cell.get("attributes") or {}).get("src", "")}
     clk_bits = net.conn(cname, "CLK")
-    info["width"] = len(net.conn(cname, "Q"))
+    info["width"] = int((cell.get("attributes") or {}).get("q3a_width") or len(net.conn(cname, "Q")))
     q = net.conn(cname, "Q")
-    names = sorted({net.bit_name[b].split("[")[0] for b in q if b in net.bit_name})
+    # Strip only a trailing bit index: generate scopes (`gen[0].u.r`) keep theirs.
+    names = sorted({re.sub(r"\[\d+\]$", "", net.bit_name[b]) for b in q if b in net.bit_name})
     info["name"] = names[0] if names else cname
     if clk_bits:
         bit, inv, logic = net.trace_buffers(clk_bits[0])
@@ -268,9 +284,11 @@ def _domain_key(info: dict[str, Any]) -> str:
 
 
 def blackboxes(mod: dict[str, Any]) -> list[str]:
-    """Cell types left undefined after elaboration (their outputs are unconstrained)."""
-    return sorted({str(c.get("type")) for c in (mod.get("cells") or {}).values()
-                   if not str(c.get("type") or "").startswith("$")})
+    """Modules left undefined after elaboration (their outputs are unconstrained)."""
+    found = {str(c.get("type")) for c in (mod.get("cells") or {}).values()
+             if not str(c.get("type") or "").startswith("$")}
+    found |= set((mod.get("attributes") or {}).get("q3a_blackboxes") or [])
+    return sorted(found)
 
 
 def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
@@ -475,8 +493,15 @@ def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
     counts = defaultdict(int)
     for c in crossings:
         counts[c["class"]] += 1
+    attrs = mod.get("attributes") or {}
+    frontend = {"name": attrs.get("frontend") or "yosys"}
+    for key, out in (("q3a_cross_check", "cross_check"), ("q3a_notes", "notes"),
+                     ("q3a_pruned_sources", "pruned_sources")):
+        if attrs.get(key):
+            frontend[out] = attrs[key]
     return {
         "schema_version": DOMAINS_SCHEMA_VERSION,
+        "frontend": frontend,
         "blackboxes": blackboxes(mod),
         "clocks": sorted(clocks.values(), key=lambda c: (-c["flops"], c["name"])),
         "resets": sorted(resets.values(), key=lambda r: (-r["flops"], r["name"])),
@@ -589,8 +614,9 @@ def markdown(doc: dict[str, Any]) -> str:
         f"**Resets:** {s.get('resets', 0)}  **Crossings:** {s.get('crossings', 0)} "
         f"(unsafe: {s.get('unsafe', 0)})",
         "",
-        "Structural analysis of the flattened netlist. It locates crossings; it does not "
-        "prove metastability safety, data coherency or reset-domain ordering.",
+        "Structural analysis of the flattened register graph "
+        f"(RTL frontend: {(doc.get('frontend') or {}).get('name', 'yosys')}). It locates crossings; "
+        "it does not prove metastability safety, data coherency or reset-domain ordering.",
         "",
         "## Clocks",
         "",
@@ -618,6 +644,18 @@ def markdown(doc: dict[str, Any]) -> str:
     if doc.get("mismatches"):
         lines += ["", "## Declaration mismatches", ""]
         lines += [f"- {m}" for m in doc["mismatches"]]
+    fe = doc.get("frontend") or {}
+    if fe.get("cross_check") or fe.get("notes") or doc.get("blackboxes"):
+        lines += ["", "## Frontend", "", f"- **RTL frontend:** {fe.get('name')}"]
+        cc = fe.get("cross_check") or {}
+        if cc:
+            detail = cc.get("reason") or f"{cc.get('checked', 0)} registers compared"
+            lines.append(f"- **Q3AFORMAL event-schedule cross-check:** {cc.get('status')} ({detail})")
+            lines += [f"  - {m}" for m in cc.get("mismatches") or []]
+        lines += [f"- {n}" for n in fe.get("notes") or []]
+        if doc.get("blackboxes"):
+            lines.append("- **Black boxes (no RTL; outputs unconstrained):** "
+                         + ", ".join(f"`{b}`" for b in doc["blackboxes"]))
     lines += ["", "## Port domains", "", "| Port | Domains |", "|---|---|"]
     for name, doms in sorted((doc.get("signal_domains") or {}).items()):
         lines.append(f"| `{name}` | {', '.join(doms) or '-'} |")

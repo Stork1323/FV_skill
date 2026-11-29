@@ -34,6 +34,9 @@ A human reviews both reports and approves the SVA before the formal run counts.
 - Never guesses. Ambiguous, incomplete or conflicting behaviour is reported to
   its owner (spec author or spec skill, RTL designer or RTL skill, verification
   engineer) in `formal/reports/handoff.md`.
+- Uses **Q3AFORMAL** for everything by default: it reads the RTL (interface,
+  module inventory, clocks/resets/CDC) and proves the properties. Yosys is not
+  needed.
 - Supports any number of clock and reset domains, with structural CDC analysis.
 - Runs formal checks with **Q3AFORMAL** (default), **SymbiYosys**, **Yosys** SAT
   or a configured commercial command backend.
@@ -45,22 +48,24 @@ A human reviews both reports and approves the SVA before the formal run counts.
 ## Prerequisites
 
 - Python 3.9+ (standard library only).
-- Yosys, for RTL elaboration, interface and domain analysis.
+- Q3AFORMAL (`q3aformal-sourcecheck` or `q3aformal`): the default RTL frontend
+  and the default backend. If it is not on `PATH`, set `Q3AFORMAL_HOME` or
+  `backends.q3aformal.search_paths` in `formal/tools.json`.
+- Optional: Yosys, to read the RTL instead (`formal.frontend: "yosys"` in
+  `design.json`, or `init --frontend yosys`).
 - A formal backend:
-  - Q3AFORMAL (`q3aformal-sourcecheck` or `q3aformal`), the default. If it is
-    not on `PATH`, set `Q3AFORMAL_HOME` or `backends.q3aformal.search_paths` in
-    `formal/tools.json`;
+  - Q3AFORMAL, the default;
   - SymbiYosys (`sby`, with Yosys and a solver);
   - Yosys (`sat`, single clock only);
   - a commercial tool through a `command` backend in `formal/tools.json`
     (needs a licensed environment).
 - Optional: `iverilog`/`vvp` for counterexample replay, `fst2vcd` for FST traces.
 
-If the selected backend is unavailable, the CLI exits with code **3**
-(`BACKEND_UNAVAILABLE`) and writes the options to
+If Q3AFORMAL or the selected backend is unavailable, the CLI exits with code
+**3** (`BACKEND_UNAVAILABLE`) and writes the options to
 `formal/reports/backend_decision.json`: install Q3AFORMAL, switch to SymbiYosys
-or Yosys, or configure a commercial tool. The skill asks the user; it never
-installs or switches on its own.
+or Yosys (and read the RTL with Yosys), or configure a commercial tool. The
+skill asks the user; it never installs or switches on its own.
 
 ## Quick start
 
@@ -110,11 +115,11 @@ Or simply ask the agent:
 
 ### 2. Scaffold (`init`)
 
-- Writes `formal/design.json` and `formal/tools.json` (default backend
-  `q3aformal`).
-- Elaborates the RTL and infers every clock and reset, including resets driven
-  through reset synchronizers. Writes `formal/schemas/domains.json` and
-  `formal/reports/cdc.md`.
+- Writes `formal/design.json` and `formal/tools.json` (default backend and RTL
+  frontend: `q3aformal`).
+- Elaborates the RTL with Q3AFORMAL and infers every clock and reset, including
+  resets driven through reset synchronizers. Writes `formal/schemas/domains.json`
+  and `formal/reports/cdc.md`.
 - Writes the spec-point inventory `formal/spec/spec_points.md` (ID-defined
   points, normative sentences, invariants), the RTL module list
   `formal/spec/rtl_modules.json` (target candidates and their ports) and a
@@ -212,6 +217,17 @@ missing piece of information, finding, unchecked domain and unsafe crossing,
 routed to the spec, RTL or verification owner. The JSON is meant for an
 orchestrating agent that dispatches items to a spec or RTL generation skill.
 
+### RTL frontend
+
+Q3AFORMAL reads the RTL by default. Its elaboration gives the ports, parameters,
+hierarchy and black boxes; its preprocessed tokens feed a structural dataflow
+pass for the clock/reset/CDC analysis; and its event schedule cross-checks each
+register's clock and async reset (`AGREES` / `DISAGREES` in `cdc.md`, or
+`SKIPPED` with the reason when Q3AFORMAL cannot lower the whole design). Modules
+without RTL are stubbed and reported as black boxes. Set
+`"formal": {"frontend": "yosys"}` to read the RTL with Yosys instead. Details
+are in [docs/reference.md](docs/reference.md#rtl-frontend).
+
 ### Multi-clock / multi-reset designs
 
 - Clocks, resets and crossings are found structurally. Crossing classes:
@@ -303,6 +319,7 @@ skills/formal-sva/
   scripts/
     fv.py                               CLI entry point
     fv_analysis.py                      spec analysis: inventory, validation, targets, the two reports
+    fv_q3a_frontend.py                  Q3AFORMAL RTL frontend: elaboration, black-box stubs, dataflow graph
     fv_bundle.py / fv_domains.py        init/prepare, clock/reset/CDC structural analysis
     fv_coverage.py                      activation, feature and domain coverage, contract gaps
     fv_handoff.py                       ambiguity/gap routing to spec, RTL and verification owners
@@ -383,7 +400,8 @@ on a single contract at `formal/schemas/formal_contract.json`.
 - **Configuration**: only the parameters chosen per target are checked;
   top-level parameters must be integers.
 - **CDC**: crossings are classified structurally; metastability, MTBF and RDC
-  ordering are not proven.
+  ordering are not proven. The Q3AFORMAL frontend works per signal, so it can
+  list a few more crossings than a bit-level (Yosys) netlist.
 - **Unbounded liveness** cannot be formalized in the portable subset.
 - **Commercial backends**: live qualification needs a licensed environment and is
   reported separately from mocked tests.

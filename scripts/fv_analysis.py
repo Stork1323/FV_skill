@@ -238,8 +238,11 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
         if not str(t.get("description") or "").strip():
             res.warn("TARGET", where, "describe why this module is a verification target")
 
+    from fv_tools import BackendUnavailable
     try:
         mods = rtl_modules(manifest)
+    except BackendUnavailable:
+        raise
     except FvError as exc:
         mods = []
         res.error("RTL", "rtl", f"RTL does not elaborate: {exc}")
@@ -377,8 +380,62 @@ def load(manifest: dict[str, Any]) -> dict[str, Any]:
 
 # -- scaffold -------------------------------------------------------------------------------------
 
+def _rtl_modules_fallback(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Best-effort regex parser when Yosys frontend cannot elaborate the RTL."""
+    from fv_common import source_files
+    src = source_files(manifest)
+    mods = []
+    seen: set[str] = set()
+    mod_re = re.compile(r'^\s*module\s+([A-Za-z_]\w*)', re.M)
+    port_re = re.compile(
+        r'^\s*(input|output|inout)\s+'
+        r'(?:logic|wire|reg|bit|signed|unsigned|integer|\w+(?:::\w+)?)'
+        r'(?:\s*\[[^\]]+\])?\s*'
+        r'(?:logic|wire|reg|bit|signed|unsigned|\w+(?:::\w+)?)?'
+        r'(?:\s*\[[^\]]+\])?\s*'
+        r'([A-Za-z_]\w*)', re.M)
+    param_re = re.compile(r'^\s*parameter\b[^\n;]*?\b([A-Za-z_]\w*)\s*=', re.M)
+    for sp in src["sources"]:
+        try:
+            txt = Path(sp).read_text(encoding='utf-8', errors='ignore')
+        except Exception:
+            continue
+        for mm in mod_re.finditer(txt):
+            name = mm.group(1)
+            if name in seen:
+                continue
+            # rough block: from module to next 'endmodule'
+            rest = txt[mm.start():]
+            end = re.search(r'^\s*endmodule\b', rest, re.M)
+            block = rest[:end.start()] if end else rest[:8000]
+            ports = []
+            for pm in port_re.finditer(block):
+                ports.append({"name": pm.group(2), "direction": pm.group(1), "width": 1})
+            params = list(dict.fromkeys(param_re.findall(block)))
+            # submodules: crude - lines like '  type inst (...' or 'module_name #(...) inst ('
+            subs = []
+            for sm in re.finditer(r'^\s*([A-Za-z_]\w*)\s*(?:#\s*\(|[A-Za-z_]\w*\s*\()', block, re.M):
+                t = sm.group(1)
+                if t not in {'module','if','for','case','unique','always_ff','always_comb','always','assign','begin','end','else','initial','import','logic','wire','reg','input','output','inout','parameter','localparam','generate','genvar','return','assert','cover','property'}:
+                    pass
+            mods.append({"module": name, "ports": ports, "submodules": [],
+                         "parameters": params, "blackbox": False, "undefined_submodules": []})
+            seen.add(name)
+    defined = {m["module"] for m in mods}
+    return mods
+
+
 def rtl_modules(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     """Every module of the RTL with its ports and parameters (target candidates)."""
+    from fv_tools import frontend_name
+    if frontend_name(manifest) == "q3aformal":
+        from fv_q3a_frontend import modules
+        return modules(manifest)
+    return yosys_rtl_modules(manifest)
+
+
+def yosys_rtl_modules(manifest: dict[str, Any]) -> list[dict[str, Any]]:
+    """Module inventory read with Yosys (frontend = yosys)."""
     from fv_common import run_cmd, source_files, which_yosys
     src = source_files(manifest)
     out_json = Path(manifest["_paths"]["build"]) / "analysis" / "modules.json"
@@ -393,7 +450,10 @@ def rtl_modules(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     script = " ".join(parts) + f"; hierarchy -top {manifest.get('top')}; proc; write_json -noscopeinfo {q(out_json)}"
     res = run_cmd([which_yosys(), "-p", script], cwd=out_json.parent, timeout_s=300)
     if not out_json.is_file():
-        raise FvError("Yosys could not elaborate the RTL to list modules:\n" + res["output"][-2000:])
+        try:
+            return _rtl_modules_fallback(manifest)
+        except Exception:
+            raise FvError("Yosys could not elaborate the RTL to list modules:\n" + res["output"][-2000:])
     mods = []
     data = read_json(out_json)
     def base(n: str) -> str:

@@ -27,7 +27,8 @@ python3 -m unittest discover -s tests -v
 | `test_live_backends.py` | live yosys/sby qualification |
 | `test_analysis.py` | spec inventory, analysis validation, per-target build, reports, findings, approval, ordered run, black-box refusal |
 | `test_models.py` | spec-model registers: validation, render, live mutants |
-| `test_domains.py` | structural clock/reset/CDC analysis, init inference, domain coverage, live cdc_handshake |
+| `test_domains.py` | structural clock/reset/CDC analysis on both RTL frontends, init inference, domain coverage, live cdc_handshake |
+| `test_q3a_frontend.py` | Q3AFORMAL RTL frontend: elaboration parsing, frontend selection, missing tool (exit 3), black-box stubs, constant clock selection, memories, event-schedule cross-check, agreement with Yosys |
 | `test_multidomain_engine.py` | per-domain reset drive, `release_after`, cross-domain response, derived clocks, domain validation (live sby) |
 | `test_ai_eval.py`, `test_p0_semantics.py` | AI eval corpus, P0 semantics |
 
@@ -112,6 +113,22 @@ Q3AFORMAL (default backend) on the same targets:
 The DMA rejection could be avoided by an RTL rewrite (read the element into a
 temporary, then slice it). No profile or flag lifts the top-level limit.
 Use SymbiYosys for those targets until the tool accepts them.
+
+### Q3AFORMAL RTL frontend qualification
+
+The default RTL frontend is Q3AFORMAL (no Yosys). Compared with the Yosys
+frontend on the same RTL:
+
+| Design | Interface and modules | Clocks / resets | Crossings | Event-schedule cross-check |
+|---|---|---|---|---|
+| counter | same ports | same | none | AGREES (1 register) |
+| dual_clock | same ports | same (2 clocks, 2 async resets) | same: 1 two_flop_sync | AGREES (4 registers) |
+| cdc_handshake | same ports | same (async + sync reset) | same: 2 two_flop_sync, 1 handshake_data | AGREES (12 registers) |
+| CDC fixture (`test_domains.py`) | - | same (3 clocks, sync reset) | same 6 classes | SKIPPED: Q3AFORMAL rejects a flop-driven async reset |
+| Timer `m_vlsit_timer` | same ports and parameters on all 8 targets; same 20 modules | same: i_clk_timer / i_clk_apb, both resets traced through their synchronizers | same classes, files and directions; 380 vs 292 (per-signal graph, constant registers kept) | SKIPPED: `m_vlsit_timer.sv:2056` loop-size limit |
+
+`fv.py analyze` on the Timer builds and validates all 8 targets with the
+Q3AFORMAL frontend in about 10 s.
 
 ### Live multi-clock / multi-reset qualification
 

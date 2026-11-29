@@ -91,8 +91,17 @@ def module_header(text: str, top: str) -> tuple[str, str, str]:
     if not m:
         raise FvError(f"module '{top}' not found")
     i = m.end()
-    while i < len(text) and text[i].isspace():
-        i += 1
+    def _skip_imports(j):
+        while j < len(text):
+            while j < len(text) and text[j].isspace():
+                j += 1
+            m_imp = re.match(r"\b(?:import|export)\b[^;]*;", text[j:])
+            if m_imp:
+                j += m_imp.end()
+                continue
+            break
+        return j
+    i = _skip_imports(i)
     params = ""
     if i < len(text) and text[i] == "#":
         i += 1
@@ -103,8 +112,8 @@ def module_header(text: str, top: str) -> tuple[str, str, str]:
         end = find_matching(text, i)
         params = text[i + 1:end]
         i = end + 1
-        while i < len(text) and text[i].isspace():
-            i += 1
+        i = _skip_imports(i)
+    i = _skip_imports(i)
     if i >= len(text) or text[i] != "(":
         raise FvError(
             f"module '{top}' has no ANSI port list; the formal flow needs a "
@@ -564,12 +573,19 @@ def extract_interface(manifest: dict[str, Any], out_json: Path | None = None) ->
                 "or in formal/design.json `parameters`"
             )
 
-    out_json = out_json or (Path(manifest["_paths"]["interface"]).with_suffix(".yosys.json"))
-    # Pass only explicit overrides as chparams; passing all resolved defaults
-    # can trigger Yosys bufnorm issues on some designs.
+    from fv_tools import frontend_name
+    frontend = frontend_name(manifest)
+    out_json = out_json or (Path(manifest["_paths"]["interface"]).with_suffix(
+        ".elab.json" if frontend == "q3aformal" else ".yosys.json"))
+    # Pass only explicit overrides; passing all resolved defaults can trigger
+    # Yosys bufnorm issues on some designs.
     explicit_params = {k: v for k, v in parameters.items() if k in config}
-    ydata = yosys_port_widths(src["sources"], src["include_dirs"], src["defines"], top, out_json,
-                              params=explicit_params)
+    if frontend == "q3aformal":
+        from fv_q3a_frontend import interface_json
+        ydata = interface_json(manifest, top, explicit_params or None, out_json)
+    else:
+        ydata = yosys_port_widths(src["sources"], src["include_dirs"], src["defines"], top, out_json,
+                                  params=explicit_params)
     mod = ydata["modules"][top]
     yports = mod.get("ports") or {}
 
@@ -631,7 +647,9 @@ def extract_interface(manifest: dict[str, Any], out_json: Path | None = None) ->
         "sources": [str(p.resolve()) for p in src["sources"]],
         "include_dirs": [str(p.resolve()) for p in src["include_dirs"]],
         "defines": src["defines"],
-        "yosys_json": str(Path(out_json).resolve()),
+        "frontend": frontend,
+        "elaboration_json": str(Path(out_json).resolve()),
+        "blackboxes": ydata.get("blackboxes") or [],
         "port_count": len(ports),
     }
 

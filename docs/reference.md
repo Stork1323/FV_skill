@@ -138,6 +138,47 @@ invariants end as BMC_PASS (bounded from reset) rather than PROVEN.
   `--project` is not given.
 * `paths` may override any default output path.
 
+## RTL frontend
+
+The RTL frontend reads the RTL: the design interface (`prepare`), the module
+inventory and black boxes (`init`, `analyze`), and the clock/reset/CDC analysis.
+**Q3AFORMAL is the default**; Yosys is the alternative.
+
+Selection: `FV_FRONTEND` (environment), then `design.json formal.frontend`, then
+`tools.json frontend` (default `"q3aformal"`). `init --frontend yosys` writes
+`formal.frontend`. A missing Q3AFORMAL is a user decision (exit 3: install it,
+or read the RTL with Yosys). The skill never switches on its own.
+
+With Q3AFORMAL the frontend uses:
+
+| Q3AFORMAL command | Gives |
+|---|---|
+| `--elaborate-project` | parameters, top ports with exact widths, signals, the instance hierarchy with resolved connections, selected generate branches |
+| `--preprocess-project` | the macro-expanded token stream, read by a structural dataflow pass (procedural blocks, continuous assignments) stitched through the hierarchy |
+| `dev-check-events` (event-mask profile) | the event schedule: every state element with its clock domain and async reset; it cross-checks the dataflow pass (`AGREES`, `DISAGREES`, `NOT_COMPARED` or `SKIPPED` with the reason) |
+
+Details:
+
+* Sources are copied, never modified, to `formal/build/frontend/<hash>/`
+  (Q3AFORMAL manifests take project-relative paths). Only the defines of the
+  design are applied; Yosys also defined `SYNTHESIS` implicitly.
+* A module with no RTL is elaborated against a generated stub (inputs only,
+  widths from Q3AFORMAL's diagnostics) and reported as a black box; `analyze`
+  still refuses a target that contains one.
+* Parameter-constant selections (`assign clk = P ? a : b`, generate `if`/`for`)
+  are resolved as elaboration resolves them. Unpacked arrays without a reset are
+  memories; registers that reach no output are dropped (as Yosys `opt_clean`).
+* The dataflow pass works per signal, not per bit, and does not propagate
+  constants, so it can list a few more crossings than a bit-level netlist.
+  Clocks, resets and crossing classes agree with the Yosys frontend on the
+  bundled examples and the Timer IP.
+* When Q3AFORMAL cannot lower the whole design (for example a loop-size limit),
+  the cross-check is `SKIPPED` with the tool message; the dataflow result stands.
+
+`formal/reports/cdc.md` names the frontend and the cross-check result.
+`tools.json backends.q3aformal.frontend_cross_check: false` disables the
+cross-check.
+
 ## tools.json and backend selection
 
 The selection order is: `--backend` on the CLI, then `design.json formal.backend`,
@@ -148,6 +189,7 @@ another backend on its own**.
 {
   "schema_version": "1.0",
   "default": "q3aformal",
+  "frontend": "q3aformal",
   "backends": {
     "q3aformal": {"kind": "q3aformal", "executable": "q3aformal-sourcecheck",
                   "engine": "pdr", "profile": "Q3A-P0-R0.9.1", "timeout_s": 300,
@@ -381,7 +423,8 @@ Mandatory feature has a clear temporal requirement but no assertion.
 ## Clock domains and CDC report
 
 `formal/reports/cdc.{json,md}` (also `formal/schemas/domains.json`) lists
-clocks, resets, port domains and crossings. Crossing classes:
+clocks, resets, port domains and crossings, read by the RTL frontend (see
+[RTL frontend](#rtl-frontend)). Crossing classes:
 
 | Class | Severity | Meaning |
 |---|---|---|

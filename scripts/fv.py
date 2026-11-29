@@ -34,6 +34,7 @@ from __future__ import annotations
 import argparse
 import json
 import shlex
+import shutil
 import sys
 from pathlib import Path
 from typing import Any
@@ -64,7 +65,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
                        args.force, spec=args.spec, rtl=args.rtl,
                        sources=args.source or None,
                        legacy_extraction=args.legacy_extraction,
-                       output_dir=args.out_dir)
+                       output_dir=args.out_dir, frontend=args.frontend)
     if not args.project:
         print(f"project directory: {project} (current directory; pass --project to change)")
     manifest = load_manifest(path)
@@ -731,17 +732,36 @@ def _cmd_handoff(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     from fv_tools import describe, load_tools, tools_path
 
+    from fv_tools import executable as tool_executable, frontend_config, frontend_name
+
     ok = True
     print(f"formal-sva {SKILL_VERSION}")
     print(f"python      {sys.version.split()[0]}")
+    fe_manifest: dict = {}
+    if args.design:
+        try:
+            fe_manifest = load_manifest(args.design)
+        except FvError:
+            fe_manifest = {}
+    frontend = frontend_name(fe_manifest)
+    q3 = tool_executable(frontend_config(fe_manifest))
+    print(f"q3aformal   {q3 or 'MISSING'}")
     try:
         yosys = which_yosys()
         print(f"yosys       {yosys}")
         print(f"            {yosys_version()}")
     except FvError as exc:
+        need = frontend == "yosys"
+        ok = ok and not need
+        print(f"yosys       {'MISSING (' + str(exc) + ')' if need else 'not found (optional: frontend/backend yosys, symbiyosys)'}")
+    fe_ok = bool(q3) if frontend == "q3aformal" else shutil.which("yosys") is not None
+    print(f"frontend    {frontend} ({'available' if fe_ok else 'UNAVAILABLE'}; reads the RTL: interface, "
+          "modules, clock/reset/CDC)")
+    if not fe_ok:
         ok = False
-        print(f"yosys       MISSING ({exc})")
-    import shutil
+        if frontend == "q3aformal":
+            print("            install Q3AFORMAL, or set formal.frontend to \"yosys\" in design.json "
+                  "(ask the user which)")
     verilator = shutil.which("verilator")
     print(f"verilator   {verilator or 'not found (optional, lint only)'}")
     print(f"sby         {shutil.which('sby') or 'not found (only needed for --backend symbiyosys)'}")
@@ -798,6 +818,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--no-prepare", action="store_true")
     p.add_argument("--legacy-extraction", action="store_true",
                    help="use the old requirements.md extraction flow instead of the spec analysis")
+    p.add_argument("--frontend", choices=["q3aformal", "yosys"],
+                   help="tool that reads the RTL (default: q3aformal, from formal/tools.json)")
     p.add_argument("--out")
     p.set_defaults(func=_cmd_init)
 

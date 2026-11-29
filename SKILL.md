@@ -18,12 +18,15 @@ Reference tables (file formats, kinds, statuses, review codes, commands) are in
 
 ## Hard rules for the agent
 
-1. **Q3AFORMAL is the default backend.** If the selected backend is unavailable,
-   the CLI exits with code **3** and prints `BACKEND_UNAVAILABLE` plus the options
-   (also written to `formal/reports/backend_decision.json`). **Stop and ask the
-   user** (AskUserQuestion when available) whether to:
+1. **Q3AFORMAL is the default backend and the default RTL frontend.** It reads
+   the RTL (interface, module inventory, clocks/resets/CDC) and proves the
+   properties; Yosys is not needed. If Q3AFORMAL (or the selected backend) is
+   unavailable, the CLI exits with code **3** and prints `BACKEND_UNAVAILABLE`
+   plus the options (also written to `formal/reports/backend_decision.json`).
+   **Stop and ask the user** (AskUserQuestion when available) whether to:
    1. install Q3AFORMAL and re-run;
-   2. switch to SymbiYosys (`--backend symbiyosys`) or Yosys;
+   2. switch to SymbiYosys (`--backend symbiyosys`) or Yosys, and for the
+      frontend read the RTL with Yosys (`formal.frontend: "yosys"`);
    3. configure a commercial tool backend in `formal/tools.json`.
 
    Never install tools, switch backend, or report a verification result without
@@ -138,9 +141,9 @@ still available through `init --legacy-extraction`, but it is not the default.
 The skill supports any number of clock and reset domains.
 
 * **Structural analysis, without the LLM.** `init` and `prepare` elaborate the RTL
-  and find every clock, every reset (async or sync, polarity, owning clock) and
-  every clock-domain crossing. Results go to `formal/schemas/domains.json` and
-  `formal/reports/cdc.md`:
+  with the RTL frontend (Q3AFORMAL by default) and find every clock, every reset
+  (async or sync, polarity, owning clock) and every clock-domain crossing.
+  Results go to `formal/schemas/domains.json` and `formal/reports/cdc.md`:
   * crossing classes are `two_flop_sync`, `multi_bit_sync`, `handshake_data`,
     `logic_before_sync`, `unsynchronized` and `async_reset_crossing`;
   * `init` writes `clocks`/`resets` arrays to `design.json`;
@@ -210,8 +213,11 @@ project/
 
 ## Requirements
 
-* Python 3.9+ (standard library only), and Yosys for RTL elaboration and the
-  interface extraction.
+* Python 3.9+ (standard library only).
+* Q3AFORMAL, the default RTL frontend: it elaborates the RTL for the interface,
+  the module inventory and the clock/reset/CDC analysis. Yosys can do this
+  instead when `design.json formal.frontend` is `"yosys"` (or `init --frontend
+  yosys`).
 * A formal backend:
   * Q3AFORMAL (`q3aformal-sourcecheck` or `q3aformal`, the default);
   * SymbiYosys (`sby`);

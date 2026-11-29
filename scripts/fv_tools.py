@@ -31,6 +31,10 @@ from fv_common import (
 
 TOOLS_SCHEMA_VERSION = "1.0"
 DEFAULT_BACKEND = "q3aformal"
+# The RTL frontend reads the RTL for the interface, the module inventory and the
+# clock/reset/CDC analysis.  Q3AFORMAL is the default; Yosys is an alternative.
+DEFAULT_FRONTEND = "q3aformal"
+FRONTENDS = ("q3aformal", "yosys")
 
 # The command backend is intentionally generic.  The VC Formal entry is a
 # template: fill `command` with the site's invocation and `result_pattern` with
@@ -38,6 +42,7 @@ DEFAULT_BACKEND = "q3aformal"
 DEFAULT_TOOLS: dict[str, Any] = {
     "schema_version": TOOLS_SCHEMA_VERSION,
     "default": DEFAULT_BACKEND,
+    "frontend": DEFAULT_FRONTEND,
     "backends": {
         "q3aformal": {
             "kind": "q3aformal",
@@ -49,6 +54,7 @@ DEFAULT_TOOLS: dict[str, Any] = {
             "profile_auto": True,
             "reset_model": "monotonic",
             "event_bmc_frames": 16,
+            "frontend_cross_check": True,
         },
         "symbiyosys": {
             "kind": "symbiyosys",
@@ -242,6 +248,89 @@ def backend_version(cfg: dict[str, Any]) -> str:
         return ""
 
 
+# -- RTL frontend ----------------------------------------------------------------------------------
+
+def _tools_for(manifest: dict[str, Any]) -> dict[str, Any]:
+    """tools.json when it exists (never created here), else the defaults."""
+    try:
+        path = tools_path(manifest)
+        if path.is_file():
+            data = read_json(path)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return DEFAULT_TOOLS
+
+
+def frontend_name(manifest: dict[str, Any], override: str | None = None) -> str:
+    """CLI/env override > design.json formal.frontend > tools.json frontend > q3aformal."""
+    name = override or os.environ.get("FV_FRONTEND") or ""
+    if not name:
+        formal = manifest.get("_formal") or manifest.get("formal") or {}
+        name = str(formal.get("frontend") or "")
+    if not name or name == "auto":
+        name = str(_tools_for(manifest).get("frontend") or DEFAULT_FRONTEND)
+    if name not in FRONTENDS:
+        raise FvError(f"unknown RTL frontend {name!r}; choose one of: {', '.join(FRONTENDS)}")
+    return name
+
+
+def frontend_config(manifest: dict[str, Any]) -> dict[str, Any]:
+    tools = _tools_for(manifest)
+    row = (tools.get("backends") or {}).get("q3aformal") or DEFAULT_TOOLS["backends"]["q3aformal"]
+    cfg = dict(DEFAULT_TOOLS["backends"]["q3aformal"])
+    cfg.update(row if isinstance(row, dict) else {})
+    cfg["kind"] = "q3aformal"
+    cfg["name"] = "q3aformal"
+    return cfg
+
+
+def frontend_executable(manifest: dict[str, Any]) -> str:
+    """The Q3AFORMAL executable for the frontend, or a user decision (exit 3)."""
+    cfg = frontend_config(manifest)
+    exe = executable(cfg)
+    if exe:
+        return exe
+    yosys_ok = shutil.which("yosys") is not None
+    tools = _tools_for(manifest)
+    try:
+        backend_opts = backend_decision(manifest, tools, "q3aformal")["options"]
+    except Exception:
+        backend_opts = []
+    frontend_hint = ' Q3AFORMAL also reads the RTL: set "formal": {"frontend": "yosys"} as well.'
+    options: list[dict[str, Any]] = [{
+        "id": "install_q3aformal", "label": "Install Q3AFORMAL (default RTL frontend and backend)",
+        "action": ("Install/build Q3AFORMAL and put `q3aformal-sourcecheck` (or `q3aformal`) "
+                   "on PATH, or set Q3AFORMAL_HOME / tools.json backends.q3aformal.search_paths; "
+                   "then re-run the same command.")}]
+    options.append({"id": "frontend_yosys", "label": "Read the RTL with Yosys instead",
+                    "available": yosys_ok,
+                    "action": ('Set "formal": {"frontend": "yosys"} in formal/design.json (or `init '
+                               '--frontend yosys`), then re-run.')})
+    for opt in backend_opts:
+        if opt.get("id") == "install_q3aformal":
+            continue
+        options.append({**opt, "action": opt["action"] + frontend_hint})
+    decision = {
+        "schema_version": "1.0",
+        "status": "USER_DECISION_REQUIRED",
+        "role": "frontend",
+        "backend": "q3aformal",
+        "reason": _unavailable_reason(cfg),
+        "rule": ("The agent must ask the user which option to take. It must not install "
+                 "tools, switch backend or switch the frontend on its own."),
+        "options": options,
+    }
+    try:
+        out = Path(manifest["_paths"]["reports"]) / "backend_decision.json"
+        write_json(out, decision)
+        decision["artifact"] = rel_to(project_root(manifest), out)
+    except Exception:
+        pass
+    raise BackendUnavailable(format_decision(decision), decision)
+
+
 class BackendUnavailable(FvError):
     """The selected backend cannot run.  This is a user decision, never a fallback.
 
@@ -311,8 +400,9 @@ def backend_decision(manifest: dict[str, Any], tools: dict[str, Any],
 
 
 def format_decision(decision: dict[str, Any]) -> str:
+    role = "RTL frontend" if decision.get("role") == "frontend" else "formal backend"
     lines = [
-        f"BACKEND_UNAVAILABLE: formal backend {decision['backend']!r} cannot run: "
+        f"BACKEND_UNAVAILABLE: {role} {decision['backend']!r} cannot run: "
         f"{decision['reason']}.",
         "USER DECISION REQUIRED - ask the user; do not choose automatically:",
     ]

@@ -16,10 +16,12 @@ SCRIPTS = SKILL / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 from fv_coverage import contract_gaps, domain_coverage  # noqa: E402
-from fv_domains import analyze_module, netlist, suggested_design  # noqa: E402
+from fv_domains import analyze_module, netlist, suggested_design, yosys_netlist  # noqa: E402
 from fv_handoff import build as build_handoff  # noqa: E402
+from fv_tools import executable, frontend_config  # noqa: E402
 
 HAS_YOSYS = shutil.which("yosys") is not None
+HAS_Q3A = executable(frontend_config({})) is not None
 
 CDC_RTL = r"""
 module cdc_mix (
@@ -84,13 +86,18 @@ def _manifest(tmp: Path, rtl: str, top: str) -> dict:
             "_path": str(tmp / "formal" / "design.json"), "parameters": {}}
 
 
-@unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
-class CdcClassificationTests(unittest.TestCase):
+class _CdcExpectations:
+    """CDC expectations shared by both RTL frontends (mixed into a TestCase)."""
+
+    @classmethod
+    def _netlist(cls, m: dict) -> dict:
+        return netlist(m)
+
     @classmethod
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.TemporaryDirectory()
         m = _manifest(Path(cls.tmp.name), CDC_RTL, "cdc_mix")
-        cls.doc = analyze_module(netlist(m))
+        cls.doc = analyze_module(cls._netlist(m))
         cls.by_dest = {x["destination"]: x for x in cls.doc["crossings"]}
 
     @classmethod
@@ -130,7 +137,21 @@ class CdcClassificationTests(unittest.TestCase):
         self.assertTrue(all(r["clock"] for r in sug["resets"]))
 
 
+@unittest.skipUnless(HAS_Q3A, "q3aformal is not installed")
+class CdcClassificationTests(_CdcExpectations, unittest.TestCase):
+    """Default RTL frontend (Q3AFORMAL)."""
+
+
 @unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
+class YosysCdcClassificationTests(_CdcExpectations, unittest.TestCase):
+    """The same expectations with the Yosys frontend."""
+
+    @classmethod
+    def _netlist(cls, m: dict) -> dict:
+        return yosys_netlist(m)
+
+
+@unittest.skipUnless(HAS_Q3A, "q3aformal is not installed")
 class InitAndBundleTests(unittest.TestCase):
     def test_init_infers_all_domains_and_bundle_carries_them(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
