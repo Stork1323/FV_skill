@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import shutil
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -526,6 +527,8 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
     if unchecked_act:
         blocking.append("assertions without activation witness (possible vacuous pass): "
                         + ", ".join(sorted(unchecked_act)))
+    if results.get("sva_preview"):
+        blocking.append("pre-review run: the SVA are not approved yet (preview, never signoff)")
     if results.get("sva_approval_bypassed"):
         blocking.append("SVA human approval was bypassed (FV_ALLOW_MISSING_SVA_APPROVAL test mode)")
 
@@ -869,12 +872,23 @@ def _junit(results: dict[str, Any]) -> str:
     return ET.tostring(suite, encoding="unicode") + "\n"
 
 
+class _SkipPlan(Exception):
+    pass
+
+
 def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
             depth: int | None = None, timeout_s: int | None = None,
             jobs: int | None = None, induction: bool | None = None,
             properties: list[str] | None = None, quiet: bool = False,
             render_if_stale: bool = True, with_review: bool = True,
-            backend_override: str | None = None) -> dict[str, Any]:
+            backend_override: str | None = None,
+            progress: Any = None, merge_previous: bool = False,
+            with_activation: bool = True) -> dict[str, Any]:
+    """Run the rendered properties.
+
+    progress: optional callable(result) called as each property finishes.
+    merge_previous: with `properties`, keep the previous results of the other
+    properties when they were produced by the same contract (a partial re-run)."""
     started = time.time()
     # A run must use the generated, unmodified project rule set and a bundle
     # built from the current extraction/spec/RTL.
@@ -891,11 +905,15 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
     contract, bundle = _load_contract_bundle(manifest, contract_path, harness)
     root = project_root(manifest)
     props = list(harness.get("properties") or [])
+    all_props = list(props)
     if properties:
         wanted = {str(x) for x in properties}
         missing = wanted - {str(p.get("id")) for p in props}
         if missing:
             raise FvError("unknown property id(s): " + ", ".join(sorted(missing)))
+        # The activation covers of a selected assertion run with it (not for mutation runs).
+        if with_activation:
+            wanted |= {str(p.get("id")) for p in props if str(p.get("activates") or "") in wanted}
         props = [p for p in props if str(p.get("id")) in wanted]
     if not props:
         raise FvError("no properties selected")
@@ -928,6 +946,8 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         for prop in props:
             results_by_id[str(prop["id"])] = run_property(
                 harness, prop, backend_cfg, depth, timeout_s, induction, quiet=quiet)
+            if progress:
+                progress(results_by_id[str(prop["id"])])
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
@@ -939,6 +959,8 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
                 prop = futures[fut]
                 try:
                     results_by_id[str(prop["id"])] = fut.result()
+                    if progress:
+                        progress(results_by_id[str(prop["id"])])
                 except Exception as exc:  # keep the other properties running
                     results_by_id[str(prop["id"])] = {
                         "id": prop.get("id"),
@@ -1057,6 +1079,22 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
             merged["status"] = "ERROR"
             merged["error"] = "incomplete backend result: missing diagnostic artifacts"
         ordered.append(merged)
+    if properties and merge_previous:
+        # Partial re-run: the other properties keep their last results, if those came
+        # from this very contract (otherwise they describe other SVA and are dropped).
+        rpath = Path(manifest["_paths"]["results"])
+        if rpath.is_file():
+            try:
+                prev = read_json(rpath)
+            except FvError:
+                prev = {}
+            if (prev.get("contract") or {}).get("sha256") == (harness.get("contract") or {}).get("sha256"):
+                have = {str(p.get("id")) for p in ordered}
+                order = {str(p.get("id")): i for i, p in enumerate(all_props)}
+                for old in prev.get("properties") or []:
+                    if str(old.get("id")) not in have and str(old.get("id")) in order:
+                        ordered.append({**old, "run_id": run_fingerprint, "carried_over": True})
+                ordered.sort(key=lambda p: order.get(str(p.get("id")), 1 << 30))
     # Non-vacuity: link every assertion to its activation witness and downgrade
     # a pass whose trigger was never reached to VACUOUS_PASS.
     from fv_coverage import apply_activation, feature_correctness
@@ -1109,6 +1147,7 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         "features": features,
         "feature_correctness": correctness,
         "sva_approval_bypassed": bool(approval_state.get("test_bypass")),
+        "sva_preview": bool(approval_state.get("preview")),
         "activation": activation_summary,
         "assumptions": assumptions,
         "limitations": _limitations(harness, backend),
@@ -1137,8 +1176,13 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         results["review_findings"] = review_doc.get("findings") or []
         results["artifacts"].update(artifacts)
 
-    # Planning/signoff artifacts: derived from contract/bundle/results.
+    # Planning/signoff artifacts: derived from contract/bundle/results.  An engine
+    # target of the spec analysis has no plan/ledger of its own (the project's
+    # formalizability report is the plan).
+    from fv_common import is_engine_target
     try:
+        if is_engine_target(manifest):
+            raise _SkipPlan()
         from fv_plan import build as build_plan, write as write_plan
         from fv_ledger import build as build_ledger, write as write_ledger
         plan = build_plan(manifest, contract, bundle, results)
@@ -1150,6 +1194,8 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         ledger = build_ledger(manifest, bundle)
         results["completeness_ledger"] = {"summary": ledger.get("summary"), "artifacts": write_ledger(manifest, ledger)}
         results["artifacts"].update(results["completeness_ledger"]["artifacts"])
+    except _SkipPlan:
+        pass
     except Exception as exc:
         results.setdefault("warnings", []).append(f"plan/ledger generation failed: {exc}")
 
@@ -1274,7 +1320,8 @@ def _merge_waveform_artifacts(manifest: dict[str, Any], results: dict[str, Any],
         a = by_id.get(str(p.get("id")))
         if not a:
             continue
-        for k in ("vcd", "gtkw", "signals_json", "vcd_kind", "trace_kind", "evidence_class", "signals_of_interest", "counterexample_summary"):
+        for k in ("vcd", "gtkw", "signals_json", "vcd_kind", "trace_kind", "evidence_class", "signals_of_interest",
+                  "counterexample_summary", "cycle_table"):
             if a.get(k):
                 target = k
                 if k in ("vcd", "gtkw"):
@@ -1289,8 +1336,10 @@ def _merge_waveform_artifacts(manifest: dict[str, Any], results: dict[str, Any],
                     p["trace_vcd"] = m.group(1).strip()
                     break
     arts = results.setdefault("artifacts", {})
-    arts["waveforms_dir"] = rel_to(root, Path(manifest["_paths"]["reports"]) / "waveforms")
-    arts["waveforms_index"] = rel_to(root, Path(manifest["_paths"]["reports"]) / "waveforms" / "index.json")
+    wave_dir = Path(manifest["_paths"].get("waveforms") or (Path(manifest["_paths"]["reports"]) / "waveforms"))
+    arts["waveforms_dir"] = rel_to(root, wave_dir)
+    if (wave_dir / "index.json").is_file():
+        arts["waveforms_index"] = rel_to(root, wave_dir / "index.json")
 
 
 def write_handoff(manifest: dict[str, Any], results: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -1311,13 +1360,79 @@ def write_handoff(manifest: dict[str, Any], results: dict[str, Any] | None = Non
     return doc
 
 
+# Statuses whose backend work directory, logs and trace are kept for debugging.
+KEEP_WORK_STATUSES = {"FAIL", "ERROR", "TIMEOUT", "UNKNOWN", "VACUOUS_PASS", "VACUOUS",
+                      "NOT_REACHED_WITHIN_BOUND", "INCONCLUSIVE"}
+
+
+def _work_key(pid: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "_", str(pid).lower()).strip("_")
+
+
+def prune_work_dirs(manifest: dict[str, Any], results: dict[str, Any]) -> dict[str, int]:
+    """Concise mode: delete the backend work directories and logs of settled properties.
+
+    A property that passed, was proven or covered keeps its verdict, evidence hashes
+    and waveform (cover witness) in results.json and the reports; its solver scratch
+    (copied RTL, models, SAT queries, per-step logs) is noise.  Anything that did
+    not settle cleanly keeps everything for triage.
+    """
+    build = Path(manifest["_paths"]["build"])
+    logs = Path(manifest["_paths"]["reports"]) / "logs"
+    keep = {_work_key(p.get("id")) for p in results.get("properties") or []
+            if str(p.get("status")) in KEEP_WORK_STATUSES}
+    settled = {_work_key(p.get("id")) for p in results.get("properties") or []} - keep
+    # A bounded-only result keeps its (small) log: it says why the proof did not close.
+    keep_log = {_work_key(p.get("id")) for p in results.get("properties") or []
+                if str(p.get("status")) == "BMC_PASS"}
+    removed = {"dirs": 0, "logs": 0}
+    if build.is_dir():
+        for engine_dir in build.iterdir():
+            if not engine_dir.is_dir() or engine_dir.name == "frontend":
+                continue
+            for d in engine_dir.iterdir():
+                if _work_key(d.name) in settled:
+                    if d.is_dir():
+                        shutil.rmtree(d, ignore_errors=True)
+                    else:
+                        d.unlink(missing_ok=True)
+                    removed["dirs"] += 1
+    # Kept (unsettled) SymbiYosys tasks: the trace, logs and scripts stay; the per-task
+    # copy of the RTL (src/) and the elaborated model (model/) are 5-15 MB each and are
+    # regenerated by a re-run.
+    sby = build / "sby"
+    if sby.is_dir():
+        for d in sby.iterdir():
+            if d.is_dir() and _work_key(d.name) in keep:
+                for heavy in list(d.glob("*/src")) + list(d.glob("*/model")):
+                    if heavy.is_dir():
+                        shutil.rmtree(heavy, ignore_errors=True)
+                        removed["dirs"] += 1
+    if logs.is_dir():
+        for f in logs.iterdir():
+            stem = _work_key(f.name.split(".", 1)[0])
+            if stem in settled and stem not in keep_log:
+                f.unlink(missing_ok=True)
+                removed["logs"] += 1
+        if not any(logs.iterdir()):
+            logs.rmdir()
+    for p in results.get("properties") or []:
+        if _work_key(p.get("id")) in settled - keep_log:
+            p["work_pruned"] = True   # log/script paths of this property no longer exist
+    results.setdefault("artifacts", {})["pruned_work"] = removed
+    return removed
+
+
 def write_artifacts(manifest: dict[str, Any], results: dict[str, Any],
                     allow_review_errors: bool = False) -> None:
     """Write results.json, report.md, report.json, junit.xml, catalog, and waveforms."""
     root = project_root(manifest)
     results_path = Path(manifest["_paths"]["results"])
     reports = Path(manifest["_paths"]["reports"])
-    reports.mkdir(parents=True, exist_ok=True)
+    from fv_common import is_concise, is_engine_target
+    engine_target = is_engine_target(manifest)
+    if not engine_target:
+        reports.mkdir(parents=True, exist_ok=True)
     try:
         from fv_waveform import generate_for_results
         wave_index = generate_for_results(manifest, results)
@@ -1325,14 +1440,15 @@ def write_artifacts(manifest: dict[str, Any], results: dict[str, Any],
     except Exception as exc:
         results.setdefault("warnings", []).append(f"waveform generation failed: {exc}")
     try:
-        from fv_catalog import write_catalog
-        results.setdefault("artifacts", {}).update(write_catalog(manifest, results))
+        if not engine_target:
+            from fv_catalog import write_catalog
+            results.setdefault("artifacts", {}).update(write_catalog(manifest, results))
     except Exception as exc:
         results.setdefault("warnings", []).append(f"catalog generation failed: {exc}")
     try:
         from fv_coverage import markdown as fc_markdown
         fc = results.get("feature_correctness")
-        if fc:
+        if fc and not engine_target:
             write_json(reports / "feature_correctness.json", fc)
             write_text(reports / "feature_correctness.md", fc_markdown(fc))
             results.setdefault("artifacts", {}).update({
@@ -1346,10 +1462,21 @@ def write_artifacts(manifest: dict[str, Any], results: dict[str, Any],
     except Exception as exc:
         results.setdefault("warnings", []).append(f"handoff report failed: {exc}")
     results["signoff"] = compute_signoff(results, manifest, allow_review_errors=allow_review_errors)
+    if engine_target:
+        # results.json is the only per-target record; report.json was a byte copy of it
+        # and the Markdown/JUnit views are written once for the whole project.
+        for k in ("report_md", "report_json", "junit"):
+            (results.get("artifacts") or {}).pop(k, None)
+        write_json(results_path, results)
+        if is_concise(manifest):
+            prune_work_dirs(manifest, results)
+        return
     write_json(results_path, results)
     write_text(reports / "report.md", _markdown(results))
     write_json(reports / "report.json", results)
     write_text(reports / "junit.xml", _junit(results))
+    if is_concise(manifest):
+        prune_work_dirs(manifest, results)
 
 
 def _load_contract_bundle(manifest: dict[str, Any], contract_path: Path | None,

@@ -117,6 +117,30 @@ def _work_dir(manifest: dict[str, Any]) -> Path:
     return base / "frontend"
 
 
+def _drop_stale_stages(current: Path, top: str) -> None:
+    """Delete older staging copies of the RTL for the same top (other sources/defines).
+
+    Each stage is a full copy of the source set; keeping every historical one is
+    how a project grows without bound.
+    """
+    parent = current.parent
+    if not parent.is_dir():
+        return
+    for d in parent.iterdir():
+        if d == current or not d.is_dir():
+            continue
+        tops = set()
+        for m in d.glob("*.q3a"):
+            try:
+                for line in m.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("top "):
+                        tops.add(line.split(None, 1)[1].strip())
+            except OSError:
+                pass
+        if top in tops or not tops:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class Stage:
     """A Q3AFORMAL project root holding a copy of the RTL source set.
 
@@ -148,6 +172,7 @@ class Stage:
         for item in [*map(str, src["include_dirs"]), *self.defines, self.top]:
             h.update(item.encode())
         self.root = _work_dir(manifest) / h.hexdigest()[:16]
+        _drop_stale_stages(self.root, self.top)
         self.origin: dict[str, str] = {}
         self.sources: list[str] = []
         self.includes: list[str] = []

@@ -11,8 +11,9 @@
    the CLI exits with code 3 (`BACKEND_UNAVAILABLE`). The agent must ask the
    user to install Q3AFORMAL or to choose SymbiYosys, Yosys or a commercial
    backend. It never switches backend on its own.
-3. The project rule files under `formal/rules/` are generated from the skill
-   and checked before extraction. A hand-edited rule file fails the pipeline.
+3. These rules are read from the skill. Results record their hash
+   (`rules_sha256`). In `full` artifact mode they are also copied to
+   `formal/rules/`, and a hand-edited copy fails the pipeline.
 4. The spec analysis is the only place where spec points are interpreted. The
    per-target requirement and contract files under `formal/targets/` are
    generated from it and are never edited by hand.
@@ -28,4 +29,4 @@
 8. A failing run, a failing comparison or a review with errors never updates the
    regression baseline without an explicit, documented flag.
 9. Do not edit `formal/build`, `formal/src/generated`, `formal/results`,
-   `formal/reports` or `formal/rules`; they are regenerated.
+   `formal/reports`, `formal/targets` or `formal/rules`; they are regenerated.

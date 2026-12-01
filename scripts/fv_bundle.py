@@ -18,6 +18,7 @@ from fv_common import (
     FvError,
     eprint,
     load_manifest,
+    output_root,
     project_root,
     read_json,
     rel_to,
@@ -26,6 +27,7 @@ from fv_common import (
     sha256_paths,
     source_files,
     write_json,
+    write_text,
 )
 from fv_design import const_eval, extract_interface, interface_text
 
@@ -363,6 +365,77 @@ def prepare(manifest: dict[str, Any], out_path: Path | None = None,
     return bundle
 
 
+class RtlNotReadable(FvError):
+    """The RTL frontend could not elaborate the design: a user decision (exit 4)."""
+
+
+EXIT_RTL_NOT_READABLE = 4
+
+# Regenerated outputs of the spec-analysis flow (never edit, never commit).
+GITIGNORE = """# formal-sva: regenerated outputs (do not edit or commit)
+build/
+state/
+targets/
+rules/
+results/
+schemas/
+src/
+reports/waveforms/
+"""
+
+
+def write_gitignore(manifest: dict[str, Any]) -> None:
+    out = output_root(manifest) / "formal" / ".gitignore"
+    if not out.exists():
+        write_text(out, GITIGNORE)
+
+
+def _undefined_macros(manifest_like: dict[str, Any]) -> list[str]:
+    """`ifdef/`ifndef macros used by the RTL that the configuration does not define."""
+    try:
+        src = source_files(manifest_like)
+    except Exception:  # noqa: BLE001
+        return []
+    defined = {str(d).partition("=")[0].strip() for d in src.get("defines") or []}
+    seen: dict[str, None] = {}
+    for path in src.get("sources") or []:
+        try:
+            text = Path(path).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for m in re.finditer(r"`(?:ifdef|ifndef|elsif)\s+([A-Za-z_][A-Za-z0-9_]*)", text):
+            if m.group(1) not in defined:
+                seen.setdefault(m.group(1), None)
+    return list(seen)
+
+
+def _rtl_not_readable_message(project: Path, provisional: dict[str, Any], error: str,
+                              frontend: str | None) -> str:
+    macros = _undefined_macros({**provisional, "_root": str(project),
+                                "_path": str(project / "formal" / "design.json")})
+    synth = [m for m in macros if re.search(r"SYNTH|FORMAL|FPGA|ASIC", m, re.I)]
+    lines = [
+        "RTL_NOT_READABLE: the RTL frontend "
+        f"({frontend or 'q3aformal'}) could not elaborate the design, so clocks, resets and "
+        "the module list are unknown. Nothing was written.",
+        "",
+        error.strip(),
+        "",
+        "USER DECISION REQUIRED - options:",
+        "  1. Select the synthesizable RTL view: re-run `init` with --define <MACRO> "
+        "(simulation-only code such as `real` variables is not formal input)"
+        + (f". Undefined macros tested by the RTL: {', '.join(macros[:12])}" if macros else "."),
+    ]
+    if synth:
+        lines.append(f"     Likely needed: {' '.join('--define ' + m for m in synth)}")
+    lines += [
+        "  2. Add missing sources or cell models with --source <file.sv> (repeatable).",
+        "  3. A construct the frontend does not support (file:line above): report it to the tool "
+        "owner, or read the RTL with Yosys (`--frontend yosys`).",
+    ]
+    return "\n".join(lines)
+
+
 def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 reset: str | None = None, force: bool = False,
                 spec: str | Path | None = None,
@@ -370,7 +443,9 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 sources: list[str] | None = None,
                 legacy_extraction: bool = False,
                 output_dir: str | Path | None = None,
-                frontend: str | None = None) -> Path:
+                frontend: str | None = None,
+                defines: list[str] | None = None,
+                allow_blackboxes: bool = False) -> Path:
     from fv_tools import FRONTENDS, BackendUnavailable
     if frontend and frontend not in FRONTENDS:
         raise FvError(f"unknown RTL frontend {frontend!r}; choose one of: {', '.join(FRONTENDS)}")
@@ -378,6 +453,23 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
     manifest_path = project / "formal" / "design.json"
     if manifest_path.exists() and not force:
         raise FvError(f"{manifest_path} already exists (use --force to replace it)")
+    formal_existed = (project / "formal").exists()
+    try:
+        return _init_design(project, manifest_path, top, clock, reset, spec, rtl, sources,
+                            legacy_extraction, output_dir, frontend, defines, allow_blackboxes)
+    except RtlNotReadable:
+        if not formal_existed:   # "nothing was written": drop the staging copy too
+            import shutil
+            shutil.rmtree(project / "formal", ignore_errors=True)
+        raise
+
+
+def _init_design(project: Path, manifest_path: Path, top: str | None, clock: str | None,
+                 reset: str | None, spec: str | Path | None, rtl: str | Path | None,
+                 sources: list[str] | None, legacy_extraction: bool,
+                 output_dir: str | Path | None, frontend: str | None,
+                 defines: list[str] | None, allow_blackboxes: bool = False) -> Path:
+    from fv_tools import BackendUnavailable
 
     def first(*candidates: str) -> str | None:
         for c in candidates:
@@ -406,9 +498,22 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                     spec_path = spec_path / name
                     break
             else:
-                raise FvError(f"{spec_path}: no spec.md or specification.md")
+                mds = sorted(spec_path.glob("*.md"))
+                others = sorted(p.name for p in spec_path.iterdir()
+                                if p.suffix.lower() in (".pdf", ".docx", ".doc", ".html", ".txt"))
+                hint = (f" Markdown files there: {', '.join(p.name for p in mds[:8])}; pass one with --spec <file>."
+                        if mds else "")
+                if others and not mds:
+                    hint = (f" Found {', '.join(others[:5])}: formal-sva needs the specification as "
+                            "Markdown (evidence quotes are checked line by line). Convert it first "
+                            "(for example `pdftotext -layout spec.pdf spec.md` or `pandoc spec.docx -o spec.md`), "
+                            "review the conversion, then pass --spec spec.md.")
+                raise FvError(f"{spec_path}: no spec.md or specification.md.{hint}")
         if not spec_path.is_file():
             raise FvError(f"spec Markdown not found: {spec_path}")
+        if spec_path.suffix.lower() in (".pdf", ".docx", ".doc"):
+            raise FvError(f"{spec_path}: formal-sva needs the specification as Markdown; convert it first "
+                          "(for example `pdftotext -layout` or `pandoc`), review it, then pass the .md file.")
         markdown = rel_or_abs(spec_path)
     else:
         markdown = first("spec/spec.md", "docs/spec/spec.md", "spec.md")
@@ -466,8 +571,12 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
     }
     if filelist:
         provisional["rtl"] = {"filelist": filelist}
+        if rtl_sources:
+            provisional["rtl"]["sources"] = rtl_sources
     elif rtl_sources:
         provisional["rtl"] = {"sources": rtl_sources}
+    if defines and provisional.get("rtl"):
+        provisional["rtl"]["defines"] = list(dict.fromkeys(str(d) for d in defines))
     provisional["spec"] = {k: v for k, v in provisional["spec"].items() if v is not None}
 
     # Infer clock/reset from the elaborated interface when not supplied.
@@ -489,8 +598,20 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 _out = Path(output_dir).expanduser().resolve() if output_dir else project
                 tmp_manifest = {**provisional, "_root": str(project), "_path": str(manifest_path),
                                 "_paths": {"build": str(_out / "formal" / "build")}}
-                suggested = suggested_design(analyze_module(netlist(tmp_manifest)))
-            except BackendUnavailable:
+                mod_doc = analyze_module(netlist(tmp_manifest))
+                suggested = suggested_design(mod_doc)
+                bbs = list(mod_doc.get("blackboxes") or [])
+                if bbs and not allow_blackboxes:
+                    raise RtlNotReadable(
+                        "RTL_NOT_READABLE: the design instantiates module(s) with no RTL: "
+                        + ", ".join(bbs[:12]) + ". Clock/reset/CDC inference through them is a guess "
+                        "(a reset that only reaches the logic through a missing synchronizer cell is not "
+                        "seen at all). Nothing was written.\n\nUSER DECISION REQUIRED - options:\n"
+                        "  1. Add their models: re-run `init` with --source <cell.sv> (repeatable), e.g. "
+                        "the library cell models your filelist leaves out.\n"
+                        "  2. Accept them as black boxes: re-run with --allow-blackboxes (targets that "
+                        "contain them are still refused by `analyze`).")
+            except (BackendUnavailable, RtlNotReadable):
                 raise
             except Exception as exc:  # noqa: BLE001
                 eprint(f"warning: structural clock/reset inference failed: {exc}")
@@ -516,17 +637,27 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
                 hits = [n for n in names if re.search(r"(^|_)(rst|reset|clr|clear)(_|n$|ni$|b$|$)", n, re.I)]
                 if len(hits) == 1:
                     sig = hits[0]
-                    active = "low" if re.search(r"(n|ni|b|_n|_ni|_b)$", sig, re.I) else "high"
+                    toks = sig.lower().split("_")
+                    low = any(t in ("n", "ni", "b", "nb", "l") for t in toks[1:]) or \
+                        any(re.search(r"(rst|reset|clr|clear)(n|ni|b)$", t) for t in toks)
+                    active = "low" if low else "high"
+                    eprint(f"warning: reset {sig} polarity ({active}) and kind were guessed from its name; "
+                           "confirm them against the spec")
                     provisional["reset"] = {"signal": sig, "active": active, "kind": "unknown", "inferred": True}
+                elif reset:
+                    provisional["reset"] = {"signal": reset, "active": "low", "kind": "unknown"}
                 else:
-                    provisional["reset"] = {"signal": reset or "i_rst_n", "active": "low",
+                    eprint("warning: no unique reset input found"
+                           + (f" (candidates: {', '.join(hits)})" if hits else "")
+                           + "; pass --reset or edit formal/design.json")
+                    provisional["reset"] = {"signal": hits[0] if hits else None, "active": "low",
                                             "kind": "unknown", "inferred": True}
-        except BackendUnavailable:
+        except (BackendUnavailable, RtlNotReadable):
             raise
         except FvError as exc:
-            eprint(f"warning: could not infer clock/reset: {exc}")
-            provisional["clock"] = {"signal": clock or "i_clk", "edge": "posedge", "inferred": True}
-            provisional["reset"] = {"signal": reset or "i_rst_n", "active": "low", "kind": "unknown", "inferred": True}
+            # Never continue on a guessed clock/reset: without the elaborated RTL the
+            # scaffold has no target candidates and every later step is built on sand.
+            raise RtlNotReadable(_rtl_not_readable_message(project, provisional, str(exc), frontend))
 
     if output_dir:
         out = Path(output_dir).expanduser().resolve()
@@ -535,6 +666,7 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
         except ValueError:
             provisional["output_dir"] = str(out)
     provisional["formal"] = dict(DEFAULT_FORMAL)
+    provisional["formal"]["artifacts"] = "full" if legacy_extraction else "concise"
     if frontend:
         provisional["formal"]["frontend"] = frontend
     provisional["formal"]["reset_cycles"] = (provisional.get("reset") or {}).get("cycles", 2)
@@ -547,6 +679,7 @@ def init_design(project: Path, top: str | None = None, clock: str | None = None,
 
     ensure_tools(manifest)
     generate_rules(manifest)
+    write_gitignore(manifest)
     structured = (manifest.get("spec") or {}).get("structured")
     if legacy_extraction or (structured and (project / str(structured)).is_file()):
         extract_spec(manifest, quiet=True)

@@ -12,8 +12,14 @@ the file, builds `formal/targets/<id>/` per target and writes the two reports.
 
 | Key | Content |
 |---|---|
-| `targets[]` | `{id, module, parameters, clock, reset, clocks?, resets?, models[], depth?, reset_plan?, not_proven?, description}`; one engine project per target |
-| `items[]` | `{id, kind, spec_ids[], feature, source, quote, statement, verdict, reason_class, reason, missing[], target, properties[], covered_by[], findings[]}` |
+| `targets[]` | `{id, module, parameters, clock, reset, clocks?, resets?, models[], depth?, required_depth?, required_depth_reason?, reset_plan?, not_proven?, description}`; one engine project per target |
+| `items[]` | `{id, kind, spec_ids[], feature, source?, quote?, statement, verdict, reason_class, reason, missing[], target, properties[], covered_by[], findings[]}` |
+
+Evidence: for ID-defined points `source`/`quote` are pre-filled by the scaffold from the
+inventory, and derived from it when omitted; write them only for statements without an ID.
+One item may group several IDs (`spec_ids: [...]`) that share a verdict and reason — for
+example every physical/timing-closure requirement in one `not_formalizable` item.
+Properties may carry `required_depth` (see [Bounds](#bounds-required_depth-bounded-results)).
 
 Validation codes:
 
@@ -27,6 +33,7 @@ Validation codes:
 | `PROPERTY_TARGET` / `TARGET` | an unknown target, or a module not in the RTL |
 | `BLACKBOX` | the target instantiates modules with no RTL; add models to `rtl.sources` or `formal.allow_blackboxes` |
 | `FINDING` | a malformed findings entry |
+| `REQUIRED_DEPTH` | `required_depth` is not a positive integer, has no reason, or exceeds the target `depth` (warning) |
 
 Contract-validator errors of each generated target project are reported per target.
 
@@ -50,8 +57,9 @@ Commands:
 | Command | Purpose |
 |---|---|
 | `fv.py analyze --design D` | validate the analysis, build the targets, write the reports |
-| `fv.py analyze --design D --run [--backend B] [--jobs N]` | also run a pre-review formal run per target (results in both reports; never signoff evidence) |
-| `fv.py analyze --design D --scaffold [--force]` | rewrite the skeleton (`init` does this) |
+| `fv.py analyze --design D --run [--backend B] [--jobs N] [--target ID]` | also run a pre-review formal run per target (or only the named targets; the others keep their last results). Results are in the reports, never signoff evidence. The exit status reflects validation only: a FAIL in the preview still exits 0, so read `summary.md` |
+| `fv.py analyze --design D --scaffold [--force]` | rewrite the skeleton (`init` does this; `--force` discards the analysis) |
+| `fv.py analyze --design D --refresh-inventory` | re-read the spec and RTL into `spec_points.md` / `rtl_modules.json` after a change to `rtl.defines`/`rtl.sources` or the spec; the analysis is kept |
 | `fv.py approve-sva --design D --reviewer NAME [--confirm <digest12>]` | human approval of the project SVA catalog (covers every target). In a terminal it asks you to type the digest prefix; without one (IDE run button, pipe) it prints the digest and the exact `--confirm` command to run after review |
 | `fv.py all --design D` | ordered run of every target after approval; reports updated |
 
@@ -137,6 +145,15 @@ invariants end as BMC_PASS (bounded from reset) rather than PROVEN.
   `design.json`. `init` puts the project in the current directory when
   `--project` is not given.
 * `paths` may override any default output path.
+* `formal.timeout_s` is the per-property budget of each backend task (BMC and the
+  proof phase each get it); it overrides the backend's `timeout_s` in `tools.json`,
+  which is only the default.
+* `formal.artifacts`: `"concise"` (default of the analysis flow; `init` writes it) or
+  `"full"`. Concise keeps `formal/reports/` as the only human-facing folder
+  (summary, formalizability, SVA catalog, handoff, CDC, JUnit, real waveforms),
+  writes no rule copies or per-target report copies, and deletes the backend work
+  directories and logs of properties that passed. Full keeps everything (debug,
+  legacy flow).
 
 ## RTL frontend
 
@@ -252,32 +269,7 @@ the profile and the reason in each result, and reports
 `UNSUPPORTED_CONSTRUCT` with the tool's `file:line` when the installed build
 cannot support the design.
 
-## Requirement extraction format
-
-```markdown
-### REQ-001 -- Reset value
-
-- **Feature:** F01
-- **Category:** reset
-- **Statement:** While i_rst_n is low, q shall be 4'b0000.
-- **Source:** L37
-- **Evidence:** "While `i_rst_n` is low, `q` shall be `4'b0000`."
-- **Clarity:** clear
-- **Proposed property:** reset_value
-- **Owner:** spec_agent
-- **Blocking:** no
-```
-
-| Field | Values |
-|---|---|
-| `Source` | `L12` or `L12-L18`, counted in the spec Markdown named in the front matter (`spec:`) |
-| `Clarity` | `clear`, `ambiguous`, `incomplete`, `conflicting`, `missing_info`, `untestable` |
-| `Owner` | `spec_agent` (spec-generation skill), `spec_engineer`, `architecture_engineer`, `rtl_agent` (RTL-generation skill), `verification_engineer` |
-| `Proposed property` | `always`, `next`, `response`, `stability`, `reset_value`, `cover`, `assume`, `static`, `unknown` |
-
-A non-clear requirement must have `Question`, `Owner` and `Blocking`.
-
-### answers.json
+## answers.json (clarification answers)
 
 Answers come from a human or from the spec/RTL skill, never from formal-sva:
 
@@ -319,7 +311,7 @@ An answer is rejected, and the question stays open, when any of these hold:
 | `next` | `trigger`, `expr`, optional `when` | trigger at *t* gives expr at *t+1* |
 | `response` | `trigger`, `response`, `min_delay`, `max_delay` (1..64) | response in `[t+min, t+max]` |
 | `stability` | `trigger`, `signal`, `cycles` | `signal` stable for `cycles` edges after trigger |
-| `reset_value` | `expr` | `expr` holds while reset is active |
+| `reset_value` | `expr` | async reset: `expr` holds while reset is active. Sync reset: `expr` holds on the edge **after** a sampled reset cycle (the flops take the value at that edge), even if reset was released meanwhile; a value required *during* a sync reset cycle is an `always` with `when: <reset active>` and `disable_reset: false` |
 | `cover` | `expr`, optional `when` | reachability; `role: "cover"` only |
 
 Roles are `assert`, `assume` and `cover`. Severity is `error` (the default for
@@ -422,24 +414,91 @@ Mandatory feature has a clear temporal requirement but no assertion.
 
 ## Clock domains and CDC report
 
-`formal/reports/cdc.{json,md}` (also `formal/schemas/domains.json`) lists
-clocks, resets, port domains and crossings, read by the RTL frontend (see
-[RTL frontend](#rtl-frontend)). Crossing classes:
+`formal/reports/cdc.{json,md}` (also `formal/schemas/domains.json`) lists clocks,
+resets, port domains and crossings, from the RTL frontend's flattened register graph.
 
 | Class | Severity | Meaning |
 |---|---|---|
-| `two_flop_sync` | info | A single bit captured directly by a flop whose only loads are same-domain flops |
-| `handshake_data` | info | A data bus captured under an enable from a synchronized control. The source must hold the data stable; check it with a cross-domain property |
-| `multi_bit_sync` | warning | A bus through flop synchronizers. Bits can arrive in different cycles; needs gray code or a handshake |
+| `two_flop_sync` | info | A bit through synchronizer stages: flops whose only loads are same-domain flops, or a shift register kept as one vector (`reg_chain[1:0]` in a library 2-FF cell) |
+| `handshake_data` | info | Data captured under an enable that contains a synchronized strobe (bundled data, possibly through decode logic). The source must hold it stable: check that with a cross-domain property |
+| `memory_crossing` | info | A RAM written in one domain and read in another (FIFO storage). Safe only if the pointer protocol never reads a word being written: check it with properties |
+| `related_clocks` | info | Source and destination clocks declared related (`clocks[].related_to`) |
+| `multi_bit_sync` | warning | A bus through bit synchronizers. Bits can arrive in different cycles; needs gray code or a handshake |
+| `possible_sync_chain` | warning | A multi-bit register the frontend abstracts as one node, fed by its own Q and one other-domain flop: probably a synchronizer cell, confirm it |
 | `async_reset_crossing` | warning | An async reset driven by another domain's flop (RDC) |
-| `logic_before_sync` | error | Combinational logic of source bits before the synchronizer (glitch hazard) |
-| `unsynchronized` | error | A captured value used directly by logic |
+| `logic_before_sync` | error | Combinational logic on source bits before the synchronizer (glitch hazard) |
+| `unsynchronized` | error | A captured value used directly by logic (quasi-static configuration, or a bug) |
 
-Before the run, `DOMAIN_NOT_CHECKED` (a domain with flops but no assertion) and
-`CDC_CROSSING_UNCHECKED` (a crossing with no cross-domain property) are reported
-as contract gaps. After the run, `feature_correctness.md` has a "Clock domains"
-table. A domain that is `NOT_CHECKED` or `NOT_EXERCISED` blocks signoff (the
-exception id is `domain:<name>`).
+Configuration in `design.json`:
+
+* `clocks[].related_to: "<clock name or signal>"` — the clocks share a source and a fixed
+  phase (a tied or ratio clock): crossings between them are `related_clocks`.
+* `formal.cdc.sync_cells: "<regex>"` — register names that mark library synchronizer
+  cells whose internals the structural check cannot see. Off by default: a register
+  merely *named* "sync" must never hide an unsafe crossing.
+
+Only `error` crossings go to the RTL owner in `handoff.md`, one item each; warnings are
+one review item per class for the verification engineer. Before the run,
+`DOMAIN_NOT_CHECKED` (a domain with flops but no assertion) and `CDC_CROSSING_UNCHECKED`
+(a crossing with no cross-domain property) are reported as contract gaps.
+
+## Multi-clock / multi-reset designs
+
+* `init` infers every clock and reset (async or sync, polarity, owning clock) and writes
+  `clocks`/`resets` to `design.json`; `analyze` writes the CDC report.
+* Every property on a multi-clock target names its `domain`. An end-to-end handshake
+  across domains is a `response` with `response_domain`: the trigger is sampled in the
+  source domain and the window counted in destination-clock edges. A divided synchronous
+  clock is declared with `source` + `divide_by`; other clocks are asynchronous.
+* Each domain's reset is held for its own `cycles`, then released or left free
+  (`reset_plan`); spec-stated ordering is declared with `release_after`.
+* Clocks are independent: SymbiYosys `multiclock on`, the Q3AFORMAL event-mask profile.
+  Yosys `sat` refuses multi-clock designs. Bounds count global steps (any clock edge).
+* Every domain that holds state needs an activated assertion (`DOMAIN_NOT_CHECKED` /
+  `NOT_EXERCISED` block signoff). Metastability, MTBF and RDC ordering are out of scope.
+
+## Bounds: required_depth (bounded results)
+
+A `BMC_PASS` says nothing unless the bound covers the spec scenario. Declare it in the
+analysis, in cycles of the property's clock, with the reason:
+
+```json
+{"id": "fifo", "module": "m_fifo", "depth": 24,
+ "required_depth": 20, "required_depth_reason": "fill 8 entries, drain 8, 2 cycles latency, 2 reset"}
+```
+
+(`required_depth` may also be set per property.) `summary.md` judges every `BMC_PASS`:
+
+| Shown | Meaning |
+|---|---|
+| `16 ≥ 12` | reached bound covers the declared scenario |
+| `**10 < 12**` | bound short: the check never covered the scenario — blocks signoff (`bound_short`) |
+| `**5 < 7**` | below the floor (reset prefix + the property's own window + 1): not one obligation completed |
+| `16 (req. ?)` | no `required_depth` declared for the target (`required_depth_undeclared` item) |
+
+On a multi-clock target the requirement is scaled by the number of clocks (bounds count
+global steps; an approximation for clocks of comparable frequency). The reached bound is
+the deepest *clean* bound the backend actually completed (`effective_depth`), not the
+configured depth. Editing `required_depth` does not make results stale.
+
+## Mutation testing (SVA strength)
+
+`fv.py mutate --design D [--target ID] [--max-mutants 20] [--timeout 60]` makes small,
+deterministic bug mutants of each target's RTL (the target module and its sub-hierarchy,
+library cells excluded): negated `if` conditions (not reset conditions), `==`/`!=`,
+`+`/`-`, `1'b0`/`1'b1`, a register stuck at its value, an output tied to 0. Each mutant
+runs the target's passing assertions (bounded, short budget) and stops at the first FAIL.
+
+| Mutant status | Meaning |
+|---|---|
+| `KILLED` | an assertion failed on it (the SVA detects that bug) |
+| `SURVIVED` | every assertion still passed: a behaviour no property checks, or an equivalent mutant |
+| `INVALID` | the mutant does not elaborate; excluded from the rate |
+| `UNKNOWN` | nothing was decided within the budget |
+
+`formal/reports/mutation.{json,md}` has the kill rate per target and every survivor with
+its file:line; `summary.md` shows the rate (marked stale when a target's SVA changed).
+It needs current results (`analyze --run`) and is a quality measure, not evidence.
 
 ## Review codes
 
@@ -458,19 +517,56 @@ exception id is `domain:<name>`).
 | `COVERAGE_NONE` / `COVERAGE_NO_COVER` | warning | Covers are missing. |
 | `BOUNDED_ONLY` | info | No assertion is proven by induction. |
 
-## Reports
+## Reports and project layout
 
-| Artifact | Purpose |
-|---|---|
-| `formal/reports/questions.{json,md}` | Clarification questions, by owner |
-| `formal/reports/handoff.{json,md}` | Every item formal-sva must not resolve, routed to the spec, RTL or verification owner |
-| `formal/reports/feature_correctness.{json,md}` | Per-feature verdict |
-| `formal/reports/sva_catalog.{json,md}` | The human review of the generated SVA (before the run) |
-| `formal/results/formal_results.json`, `formal/reports/report.{json,md}`, `junit.xml` | Results |
-| `formal/reports/sva_review.{json,md}` | SVA and constraint review |
-| `formal/reports/regression.{json,md}`, `regression-junit.xml` | Baseline comparison |
-| `formal/reports/backend_decision.json` | Present only while the selected backend is unavailable |
-| `formal/reports/waveforms/` | Per-property VCD/GTKW. Synthetic VCDs carry a `SYNTHETIC` header and title. |
+```
+formal/
+  design.json, tools.json, .gitignore        inputs (commit)
+  spec/spec_analysis.json, sva_approval.json authored (commit)
+  spec/spec_points.md, rtl_modules.json      generated inventory read by the LLM
+  regression/<target>.json                   baselines (commit)
+  reports/                                   the only folder a human opens
+    summary.md          start here: run mode, signoff readiness, features, targets,
+                        needs attention (bounds, grouped errors), counterexamples, mutation
+    formalizability.md  every spec point: verdict, reason, missing information, result
+    sva_catalog.md      every SVA: native SystemVerilog, spec models, evidence, result
+    handoff.md          open items for the spec, RTL and verification owners
+    cdc.md              clock/reset domains and crossings
+    mutation.md         SVA strength (after `fv.py mutate`)
+    junit.xml           CI result, one suite per target
+    waveforms/<ID>.vcd/.gtkw   real counterexamples and explicit cover witnesses only
+  targets/ build/ state/ schemas/ src/       regenerated work area (gitignored)
+```
+
+Each `.md` has a `.json` twin. `formal.artifacts` is `"concise"` by default: no rule
+copies, per-target engine projects keep only machine files (contract, generated SVA,
+`results.json`), no synthetic waveforms, and backend work directories of passing
+properties are deleted after the run (failing, vacuous, timed-out and unknown ones are
+kept; BMC_PASS keeps its log). `"full"` keeps everything for debugging.
+`formal/reports/backend_decision.json` exists only while the backend is unavailable.
+
+## Human gates
+
+| Gate | Who | How |
+|---|---|---|
+| Backend choice when the default is unavailable | user | answer the exit-3 options |
+| RTL view when the frontend cannot read it | user | answer the exit-4 options |
+| Clarification answers | human engineer or spec/RTL skill | fix the spec (preferred), or write `answers.json` |
+| Generated SVA approval | human reviewer | read `sva_catalog.md`, then `fv.py approve-sva --design D --reviewer NAME` (type the digest prefix, or `--confirm <digest12>`) |
+| Signoff exceptions, spec-SVA waivers | human | `formal/signoff_exceptions.json`, `formal/spec/spec_sva_waivers.json` |
+
+The approval is bound to every target's contract and rendered SVA, so any change makes it
+stale. To enforce the gates, install the PreToolUse hook (it blocks `approve-sva` and the
+decision files for agents):
+
+```json
+{"hooks": {"PreToolUse": [{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit",
+  "hooks": [{"type": "command",
+             "command": "python3 <skill-dir>/hooks/guard_human_gates.py"}]}]}}
+```
+
+`FV_ALLOW_MISSING_SVA_APPROVAL=1` exists only for the skill's tests; results produced with
+it are never signoff-ready.
 
 ## Regression
 
@@ -490,22 +586,23 @@ engine counts as `CHANGED`.
 
 | Command | Purpose |
 |---|---|
-| `init --project DIR [--top T] [--spec P] [--rtl P]` | Create `design.json`, `tools.json`, `rules/` and the extraction scaffold |
-| `extract --design F [--update-spec-hash]` | Parse `requirements.md`; write `requirements.json` and the questions |
-| `questions --design F` | Rebuild the questions |
-| `handoff --design F` | Rebuild the handoff report (exit 1 while items are open) |
-| `prepare --design F` | Rebuild the bundle and interface |
-| `validate --design F [--strict] [--json]` | Validate the contract |
-| `render --design F` / `catalog --design F` | Render the SVA and monitors, and the review catalog |
+| `doctor [--design F] [--backend NAME]` | Toolchain and backend availability |
+| `init --top T --spec S --rtl R [--define M] [--source F] [--allow-blackboxes] [--frontend yosys] [--project DIR] [--out-dir DIR]` | Create `design.json`, `tools.json`, `.gitignore` and the analysis scaffold. Exit 4 (`RTL_NOT_READABLE`) when the RTL cannot be elaborated or has modules with no RTL |
+| `analyze --design F` | Validate the analysis, build the targets, write the reports |
+| `analyze --design F --run [--jobs N] [--target ID] [--property ID] [--backend B]` | Pre-review run (preview, never signoff). Targets run concurrently; one line per finished property; `--target` / `--property` re-run only those, the rest keep their last results. Exit status reflects validation only |
+| `analyze --design F --refresh-inventory` | Re-read spec and RTL into `spec_points.md` / `rtl_modules.json`; the analysis is kept |
+| `analyze --design F --scaffold [--force]` | Rewrite the skeleton (`--force` discards the analysis) |
+| `mutate --design F [--target ID] [--max-mutants N] [--timeout S]` | SVA strength by mutation (needs current results) |
 | `approve-sva --design F --reviewer NAME [--confirm DIGEST12] [--print-digest]` | **Human only.** Record the SVA review |
-| `run --design F [--property ID] [--backend NAME]` | Run, then write the results, report, review and handoff |
-| `review` / `report` / `regress` / `rules` / `tools` / `status` | See `--help` |
-| `all` / `pipeline --design F [--update-baseline]` | The ordered flow |
-| `doctor [--design F] [--backend NAME]` | Toolchain, backend availability and pipeline state |
+| `all --design F [--jobs N] [--update-baseline] [--no-regress]` | Ordered run after approval, with regression per target |
+| `handoff --design F` / `status` / `tools` | See `--help` |
 
-Exit codes: `0` success; `1` verification, review, regression or signoff
-failure; `2` usage or setup error; `3` backend unavailable (user decision
-required).
+Legacy-flow commands (`extract`, `prepare`, `validate`, `render`, `catalog`, `run`,
+`review`, `report`, `regress`, `rules`): see [legacy.md](legacy.md).
+
+Exit codes: `0` success; `1` verification, review, regression or signoff failure; `2`
+usage or setup error; `3` backend unavailable; `4` RTL not readable (user decision
+required for 3 and 4).
 
 ## Troubleshooting
 
@@ -517,6 +614,8 @@ required).
 | `activation: UNCHECKED` | Raise `formal.depth` (or the property `depth`) until the `ACT-*` cover is reached. |
 | `FEATURE_NOT_CHECKED` | Formalize the feature's clear temporal requirements, or report why they cannot be checked. |
 | Blocking question | Hand `formal/reports/handoff.md` to the owner; do not answer it. |
-| Extraction error | Check the fields; evidence must be verbatim and inside the cited `Source` lines. |
+| Exit 4 `RTL_NOT_READABLE` | Add the synthesis-view macro (`--define`) or the missing cell models (`--source`); otherwise ask the user (tool limitation). |
+| `**N < M**` in the Depth column | The bound did not reach the spec scenario: raise `depth`/`timeout_s`, reduce the configuration, or add helper invariants. |
+| Low mutation kill rate | Read the survivors in `mutation.md`: each is a behaviour no property checks (or an equivalent mutant). |
 | `BMC_PASS` but not `PROVEN` | Add helper invariants (`induction_helpers`) or document the property in `scope.not_proven`. |
 | Commercial result unrecognised | Test `result_pattern` against known PASS and FAIL logs. |

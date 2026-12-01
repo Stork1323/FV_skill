@@ -499,10 +499,15 @@ def write_regression_artifacts(manifest: dict[str, Any], report: dict[str, Any])
         "regression_md": reports / "regression.md",
         "regression_junit": reports / "regression-junit.xml",
     }
+    from fv_common import is_engine_target
+    if is_engine_target(manifest):
+        # The project summary shows the regression verdict of every target.
+        paths = {"regression_json": paths["regression_json"]}
     report["artifacts"] = {k: rel_to(root, v) for k, v in paths.items()}
     write_json(paths["regression_json"], report)
-    write_text(paths["regression_md"], regression_markdown(report))
-    write_text(paths["regression_junit"], regression_junit(report))
+    if "regression_md" in paths:
+        write_text(paths["regression_md"], regression_markdown(report))
+        write_text(paths["regression_junit"], regression_junit(report))
     return report["artifacts"]
 
 

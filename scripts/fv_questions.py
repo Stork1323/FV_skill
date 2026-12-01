@@ -298,5 +298,9 @@ def write_questions(manifest: dict[str, Any], doc: dict[str, Any]) -> dict[str, 
     }
     doc["artifacts"] = {k: rel_to(root, v) for k, v in paths.items()}
     write_json(paths["questions_json"], doc)
-    write_text(paths["questions_md"], markdown(doc))
+    from fv_common import is_engine_target
+    if is_engine_target(manifest):
+        doc["artifacts"].pop("questions_md", None)
+    else:
+        write_text(paths["questions_md"], markdown(doc))
     return doc["artifacts"]

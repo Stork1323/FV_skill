@@ -268,6 +268,11 @@ def check_sva_approval(manifest: dict[str, Any], strict: bool = False) -> dict[s
     root = project_root(manifest)
     spec_dir = Path(manifest["_paths"].get("spec_dir", root / "formal" / "spec"))
     approval_path = spec_dir / "sva_approval.json"
+    if os.environ.get("FV_PREVIEW_RUN") == "1":
+        # `analyze --run`: the pre-review run that shows the reviewer which SVA hold.
+        # It is labelled as a preview everywhere and is never signoff evidence.
+        return {"approved": False, "reviewer": "", "reviewed_at": "", "sva_digest": "",
+                "preview": True}
     if not approval_path.is_file() and os.environ.get("FV_ALLOW_MISSING_SVA_APPROVAL") == "1":
         # Test-only bypass.  Results produced this way are never signoff-ready
         # (compute_signoff blocks on `sva_approval_bypassed`).
@@ -276,9 +281,9 @@ def check_sva_approval(manifest: dict[str, Any], strict: bool = False) -> dict[s
     if not approval_path.is_file():
         raise FvError(
             "COMPULSORY HUMAN GATE: missing SVA/properties approval. "
-            "Human must review generated SVA/properties (formal/reports/sva_catalog.md or "
-            "formal/src/generated/) and create formal/spec/sva_approval.json. "
-            "Record acceptance with: fv.py approve-sva --design <design.json> --reviewer <name>")
+            "A human reviewer reads formal/reports/sva_catalog.md (and summary.md), then runs "
+            "fv.py approve-sva --design <design.json> --reviewer <name>. "
+            "An agent must not run it; ask the user.")
     approval = read_json(approval_path)
     if not isinstance(approval, dict) or approval.get("approved") is not True:
         raise FvError("COMPULSORY HUMAN GATE: sva_approval.json exists but approved is not true.")

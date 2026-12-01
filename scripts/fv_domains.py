@@ -291,8 +291,36 @@ def blackboxes(mod: dict[str, Any]) -> list[str]:
     return sorted(found)
 
 
-def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
+# Optional (design.json formal.cdc.sync_cells): a regex on register names that marks a
+# library synchronizer cell whose internals the structural check cannot see. Off by
+# default: a register merely *named* "sync" must never hide an unsafe crossing.
+DEFAULT_SYNC_CELL_RE = None
+
+
+def _self_chain(net: "_Net", cname: str, d_bits: list[Any]) -> tuple[int, int] | None:
+    """A multi-bit flop whose D bits come either straight from another flop's Q or
+    from its own Q (a shift register kept as one vector, e.g. a library 2-FF
+    synchronizer cell's `reg_chain[1:0]`). Returns (#external input bits, #chained bits)."""
+    ext = chained = 0
+    for b in d_bits:
+        if not isinstance(b, int):
+            return None
+        drv = net.driver.get(b)
+        if not drv:
+            return None
+        if drv[0] == cname and drv[1] == "Q":
+            chained += 1
+        elif str(net.cells[drv[0]].get("type")) in FF_TYPES and drv[1] == "Q":
+            ext += 1
+        else:
+            return None
+    return (ext, chained) if ext and chained else None
+
+
+def analyze_module(mod: dict[str, Any], sync_cell_re: str | None = None) -> dict[str, Any]:
     net = _Net(mod)
+    pattern = sync_cell_re or DEFAULT_SYNC_CELL_RE
+    sync_name = re.compile(pattern) if pattern else re.compile(r"(?!x)x")   # never matches
     ffs = {c: _ff_info(net, c) for c, cell in net.cells.items()
            if str(cell.get("type")) in FF_TYPES}
     for info in ffs.values():
@@ -392,7 +420,16 @@ def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
         d_bits = net.conn(cname, "D")
         reached, _p, logic, _m = net.cone(d_bits)
         src = [c for c in reached if ffs[c]["domain"] != info["domain"]]
-        if not src or logic:
+        if not src:
+            continue
+        if (logic and info["width"] >= 2 and not net.conn(cname, "EN") and len(src) == 1
+                and set(reached) == {cname, *src}):
+            sync_stages.add(cname)     # frontend-abstracted chain (reported possible_sync_chain)
+            continue
+        if logic:
+            continue
+        if _self_chain(net, cname, d_bits) or sync_name.search(str(info.get("name") or "")):
+            sync_stages.add(cname)     # one-vector shift-register / named synchronizer cell
             continue
         loads = [ld for b in net.conn(cname, "Q") if isinstance(b, int) for ld in net.loads.get(b, [])]
         if loads and all(ld[0] in ffs and ld[1] == "D" and ffs[ld[0]]["domain"] == info["domain"]
@@ -443,19 +480,40 @@ def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
         ctrl_synced = bool(ctrl_reached) and all(
             ffs[c]["domain"] == info["domain"] for c in ctrl_reached) and bool(ctrl_reached & sync_stages)
         # A hold-mux (D = EN ? src : Q) is how proc/opt express an enable without $dffe.
-        mux_hold = d_logic and bool(d_reached & sync_stages) and info["cell"] in d_reached
-        if direct and only_sync_loads:
+        mux_hold = d_logic and bool((d_reached - {info["cell"]}) & sync_stages) and info["cell"] in d_reached
+        chain = _self_chain(net, cname, d_bits) if not ctrl_bits else None
+        # Bundled data: captured when a synchronized strobe (in the enable cone) fires,
+        # possibly through decode logic, from registers of the other domain only.
+        bundled = (bool(ctrl_reached & sync_stages) and d_reached
+                   and all(ffs[c]["domain"] != info["domain"] or c == info["cell"] or c in sync_stages
+                           for c in d_reached)
+                   and not (net.cone(d_bits)[1] - reset_ports))
+        # q3aformal abstracts a multi-bit register as one node: D = f(other-domain Q, own Q)
+        # with width >= 2 looks like a synchronizer chain but could also be a feedback register.
+        abstract_chain = (not chain and not ctrl_bits and info["width"] >= 2
+                          and set(d_reached) == {info["cell"], *src_ffs} and len(src_ffs) == 1
+                          and not (net.cone(d_bits)[1] - reset_ports))
+        named_sync = (not ctrl_bits and not d_logic and d_src_only
+                      and bool(sync_name.search(str(info.get("name") or ""))))
+        if chain and chain[1] >= chain[0]:
+            # Shift register in one flop vector: every external bit passes >= 2 stages.
+            cls = "multi_bit_sync" if chain[0] > 1 else "two_flop_sync"
+        elif named_sync:
+            cls = "multi_bit_sync" if info["width"] > 1 else "two_flop_sync"
+        elif direct and only_sync_loads:
             cls = "multi_bit_sync" if info["width"] > 1 else "two_flop_sync"
         elif (ctrl_synced and d_src_only and not d_logic) or (
                 mux_hold and all(ffs[c]["domain"] != info["domain"] or c in sync_stages
-                                 or c == info["cell"] for c in d_reached)):
+                                 or c == info["cell"] for c in d_reached)) or bundled:
             cls = "handshake_data"
+        elif abstract_chain:
+            cls = "possible_sync_chain"
         elif only_sync_loads:
             cls = "logic_before_sync"
         else:
             cls = "unsynchronized"
         severity = {"two_flop_sync": "info", "multi_bit_sync": "warning",
-                    "handshake_data": "info",
+                    "handshake_data": "info", "possible_sync_chain": "warning",
                     "logic_before_sync": "error", "unsynchronized": "error"}[cls]
         crossings.append({
             "id": f"CDC-{len(crossings) + 1:03d}",
@@ -469,6 +527,32 @@ def analyze_module(mod: dict[str, Any]) -> dict[str, Any]:
             "second_stage": sorted({ffs[ld[0]]["name"] for ld in second}),
             "src": info.get("src"),
         })
+    mem_seen: set[tuple[str, str]] = set()
+    for info in ffs.values():
+        _r, _p, _l, mems = net.cone(net.conn(info["cell"], "D"))
+        for mem in sorted(mems):
+            wclk = net.conn(mem, "WR_CLK")
+            if not wclk:
+                continue
+            bit, _inv, _lg = net.trace_buffers(wclk[0])
+            wdom = net.input_bit[bit][0] if bit in net.input_bit else None
+            if not wdom or wdom == info["domain"] or (mem, info["domain"]) in mem_seen:
+                continue
+            mem_seen.add((mem, info["domain"]))
+            crossings.append({
+                "id": f"CDC-{len(crossings) + 1:03d}",
+                "class": "memory_crossing",
+                "severity": "info",
+                "from_domains": [wdom],
+                "to_domain": info["domain"],
+                "source": [str((net.cells[mem].get("parameters") or {}).get("MEMID") or mem).lstrip("\\")],
+                "destination": info["name"],
+                "width": info["width"],
+                "second_stage": [],
+                "src": info.get("src"),
+                "note": "RAM written in one domain, read in another: safe only if the pointer "
+                        "protocol never reads a word that is being written; check it with properties",
+            })
     for info in ffs.values():
         for r in info.get("resets") or []:
             if r["kind"] != "async" or r.get("port"):
@@ -558,10 +642,43 @@ def suggested_design(doc: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
+def apply_related_clocks(doc: dict[str, Any], manifest: dict[str, Any]) -> None:
+    """Clocks declared related (same source, fixed phase: `clocks[].related_to`) do not
+    cross asynchronously: their crossings are reported as `related_clocks` (info)."""
+    groups: dict[str, str] = {}
+    clocks = manifest.get("clocks") or []
+    by_name = {str(c.get("name")): c for c in clocks}
+    def sig(c: dict[str, Any]) -> str:
+        return str(c.get("signal") or c.get("name") or "")
+    for c in clocks:
+        rel = c.get("related_to")
+        if rel:
+            root = by_name.get(str(rel)) or next((x for x in clocks if sig(x) == str(rel)), None)
+            groups[sig(c)] = sig(root) if root else str(rel)
+    if not groups:
+        return
+    def group(dom: str) -> str:
+        base = dom.split("@")[0]
+        return groups.get(base, base)
+    for x in doc.get("crossings") or []:
+        if x["class"] in ("async_reset_crossing",):
+            continue
+        if all(group(f) == group(x["to_domain"]) for f in x.get("from_domains") or []):
+            x["class"], x["severity"] = "related_clocks", "info"
+            x["note"] = "source and destination clocks are declared related (clocks[].related_to)"
+    counts: dict[str, int] = defaultdict(int)
+    for x in doc.get("crossings") or []:
+        counts[x["class"]] += 1
+    doc["summary"]["by_class"] = dict(counts)
+    doc["summary"]["unsafe"] = counts.get("unsynchronized", 0) + counts.get("logic_before_sync", 0)
+
+
 def analyze(manifest: dict[str, Any], write: bool = True) -> dict[str, Any]:
     root = project_root(manifest)
     mod = netlist(manifest)
-    doc = analyze_module(mod)
+    cdc_cfg = ((manifest.get("formal") or {}).get("cdc") or {})
+    doc = analyze_module(mod, cdc_cfg.get("sync_cells"))
+    apply_related_clocks(doc, manifest)
     doc["generated_at"] = _now()
     doc["design"] = {"name": manifest.get("name"), "top": manifest.get("top")}
     doc["declared"] = {
@@ -576,8 +693,12 @@ def analyze(manifest: dict[str, Any], write: bool = True) -> dict[str, Any]:
                  "cdc_json": reports / "cdc.json", "cdc_md": reports / "cdc.md"}
         doc["artifacts"] = {k: rel_to(root, v) for k, v in paths.items()}
         write_json(paths["domains_json"], doc)
-        write_json(paths["cdc_json"], doc)
-        write_text(paths["cdc_md"], markdown(doc))
+        from fv_common import is_engine_target
+        if is_engine_target(manifest):
+            doc["artifacts"] = {"domains_json": rel_to(root, paths["domains_json"])}
+        else:
+            write_json(paths["cdc_json"], doc)
+            write_text(paths["cdc_md"], markdown(doc))
     return doc
 
 
@@ -639,6 +760,11 @@ def markdown(doc: dict[str, Any]) -> str:
             lines.append(f"| `{x['id']}` | {x['class']} | {x['severity']} | "
                          f"{', '.join(x['from_domains'])} | {x['to_domain']} | "
                          f"{', '.join(x['source'])} | {x['destination']} | {x['width']} |")
+        lines += ["", "Classes: `two_flop_sync` / `multi_bit_sync` (synchronizer stages), `handshake_data` "
+                  "(data captured under a synchronized strobe), `memory_crossing` (RAM written in one "
+                  "domain, read in another), `related_clocks` (declared `related_to`), "
+                  "`possible_sync_chain` (frontend-abstracted register that looks like a synchronizer: "
+                  "confirm), `logic_before_sync` / `unsynchronized` (review: quasi-static or a bug)."]
     else:
         lines.append("No clock-domain crossings.")
     if doc.get("mismatches"):

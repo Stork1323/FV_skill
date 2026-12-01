@@ -1,7 +1,7 @@
 # Regression rules
 
-1. The baseline is `formal/regression/baseline.json`, committed with the
-   contract.
+1. The baseline is committed with the analysis: one file per verification target,
+   `formal/regression/<target>.json` (legacy flow: `formal/regression/baseline.json`).
 2. The first passing ordered run creates it: `fv.py all --update-baseline`
    (or `fv.py regress --update` after a passing run).
 3. Later runs compare property, requirement and feature statuses. A weaker

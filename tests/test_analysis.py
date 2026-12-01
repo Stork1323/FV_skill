@@ -159,6 +159,79 @@ class AnalysisFlowTests(unittest.TestCase):
         self.assertTrue((self.project / "formal" / "targets" / "counter" / "formal" / "schemas"
                          / "formal_contract.json").is_file())
 
+    def test_concise_outputs(self) -> None:
+        """The default (concise) policy: one human-facing folder, no copies, no synthetic traces."""
+        self.apath.write_text(json.dumps(_analysis(self.project), indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design, "--run", "--backend", "yosys")
+        self.assertEqual(rc, 0, out + err)
+        formal = self.project / "formal"
+        rep = formal / "reports"
+        for name in ("summary.md", "summary.json", "handoff.md", "handoff.json", "junit.xml",
+                     "formalizability.md", "sva_catalog.md"):
+            self.assertTrue((rep / name).is_file(), name)
+        self.assertTrue((formal / ".gitignore").is_file())
+        self.assertFalse((formal / "rules").exists())
+        tgt = formal / "targets" / "counter" / "formal"
+        self.assertFalse((tgt / "rules").exists())
+        self.assertFalse((tgt / "tools.json").exists())
+        self.assertEqual(sorted(p.name for p in (tgt / "reports").glob("*.md")), [])
+        self.assertFalse((tgt / "reports" / "report.json").exists())
+        waves = sorted(p.name for p in (rep / "waveforms").glob("*")) if (rep / "waveforms").is_dir() else []
+        self.assertTrue(all(n.startswith("COV-") for n in waves), waves)
+        summary = json.loads((rep / "summary.json").read_text())
+        self.assertIn("preview", summary["run"])
+        self.assertFalse(summary["signoff_ready"])
+        self.assertIn("Formal verification summary", (rep / "summary.md").read_text())
+
+    def test_evidence_derived_from_inventory_and_multi_id_cells(self) -> None:
+        spec = self.project / "spec" / "spec.md"
+        spec.write_text(spec.read_text() + "\n| ID | Text |\n|---|---|\n"
+                        "| SVA-901 / COV-901 | The counter output never skips a value. |\n")
+        doc = _analysis(self.project)
+        # one item, two IDs, no source/quote: evidence comes from the inventory
+        doc["items"].append({"id": "SVA-901", "kind": "assertion", "spec_ids": ["SVA-901", "COV-901"],
+                             "feature": "F02", "statement": "no skipped value",
+                             "verdict": "formalizable", "reason_class": "behavioral",
+                             "reason": "checked by the counting model property",
+                             "covered_by": ["PRP-INC-01"]})
+        res, _ = validate(load_manifest(self.design), doc)
+        codes = {e["code"] for e in res.errors}
+        self.assertNotIn("INVENTORY", codes, res.errors)
+        self.assertNotIn("QUOTE", codes, res.errors)
+        self.assertNotIn("SOURCE", codes, res.errors)
+        item = doc["items"][-1]
+        self.assertEqual(item["_evidence"], "inventory")
+        self.assertIn("never skips", item["quote"])
+
+    def test_cover_only_item_and_feature_verdict(self) -> None:
+        doc = _analysis(self.project)
+        # a partially formalizable item whose only property is a cover is a reachability slice
+        doc["items"].append({"id": "SP-REACH", "kind": "statement", "spec_ids": [], "feature": "F02",
+                             "source": "L52", "quote": "A cycle with `i_inc` 1 and `q` 0 shall be reachable",
+                             "statement": "inc from zero reachable", "verdict": "partially_formalizable",
+                             "reason_class": "missing_information", "reason": "only reachability is stated here",
+                             "missing": [{"info": "what follows", "from": "spec", "recommendation": "state it"}],
+                             "target": "counter",
+                             "properties": [{"id": "COV-REACH-01", "kind": "cover", "role": "cover",
+                                             "title": "inc from zero", "expr": "i_inc && q == 4'd0"}]})
+        self.apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design)
+        self.assertEqual(rc, 0, out + err)
+        f = json.loads((self.project / "formal" / "reports" / "formalizability.json").read_text())
+        feats = {x["id"]: x for x in f["features"]}
+        self.assertEqual(feats["F02"]["verdict"], "formalizable")   # the feature item's own verdict
+
+    def test_full_mode_keeps_everything(self) -> None:
+        d = json.loads(Path(self.design).read_text())
+        d["formal"]["artifacts"] = "full"
+        Path(self.design).write_text(json.dumps(d, indent=2))
+        self.apath.write_text(json.dumps(_analysis(self.project), indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design, "--run", "--backend", "yosys")
+        self.assertEqual(rc, 0, out + err)
+        tgt = self.project / "formal" / "targets" / "counter" / "formal"
+        self.assertTrue((tgt / "rules" / "manifest.json").is_file())
+        self.assertTrue((tgt / "reports" / "report.md").is_file())
+
     def test_failing_property_is_listed_as_finding(self) -> None:
         doc = _analysis(self.project)
         doc["items"][1]["properties"][0]["expr"] = "q != 4'd3"   # false: q reaches 3
@@ -169,6 +242,13 @@ class AnalysisFlowTests(unittest.TestCase):
         md = (self.project / "formal" / "reports" / "formalizability.md").read_text()
         self.assertIn("## Findings", md)
         self.assertIn("demonstration finding", md)
+        summary = (self.project / "formal" / "reports" / "summary.md").read_text()
+        self.assertIn("PRP-INC-01", summary.split("## Needs attention", 1)[1])
+        handoff = json.loads((self.project / "formal" / "reports" / "handoff.json").read_text())
+        self.assertIn("demonstration finding", [h["summary"] for h in handoff["items"]])
+        # the failing property keeps its work directory for triage
+        build = self.project / "formal" / "targets" / "counter" / "formal" / "build"
+        self.assertTrue(any("prp_inc_01" in str(p).lower() for p in build.rglob("*")))
 
     def test_approval_and_ordered_run(self) -> None:
         self.apath.write_text(json.dumps(_analysis(self.project), indent=2))
@@ -248,3 +328,21 @@ class OutputDirectoryTests(unittest.TestCase):
             self.assertTrue((outs / "formal" / "targets" / "counter" / "formal" / "design.json").is_file())
             self.assertFalse((proj / "formal" / "reports").exists())
             self.assertFalse((proj / "formal" / "targets").exists())
+
+
+@unittest.skipUnless(HAS_YOSYS, "yosys is not installed")
+class InitFailureTests(unittest.TestCase):
+    def test_unreadable_rtl_exits_4_and_writes_nothing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            shutil.copytree(COUNTER / "spec", tmp / "spec")
+            shutil.copytree(COUNTER / "src", tmp / "src")
+            rtl = tmp / "src" / "rtl" / "counter.sv"
+            rtl.write_text(rtl.read_text().replace("endmodule", "  this is not verilog ;\nendmodule"))
+            proj = tmp / "proj"
+            rc, out, err = _cli("init", "--project", str(proj), "--top", "counter", "--frontend", "yosys",
+                                "--spec", str(tmp / "spec" / "spec.md"),
+                                "--rtl", str(tmp / "src" / "rtl" / "filelist.f"))
+            self.assertEqual(rc, 4, out + err)
+            self.assertIn("RTL_NOT_READABLE", err)
+            self.assertFalse((proj / "formal").exists())

@@ -19,6 +19,7 @@ from fv_common import (
     SKILL_ROOT,
     SKILL_VERSION,
     canonical_json,
+    is_concise,
     project_root,
     read_json,
     rel_to,
@@ -60,8 +61,25 @@ def _render(template: Path, values: dict[str, str]) -> str:
     return body
 
 
+def _virtual(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Rule manifest of the skill's own rule files (concise mode: nothing on disk).
+
+    The rules are part of the skill, not of the project: copying them into every
+    project and every verification target only duplicates them.  The hash binds a
+    run to the exact skill rule set it used.
+    """
+    files = {p.name: sha256_file(p) for p in _templates()}
+    return {"schema_version": RULES_SCHEMA_VERSION, "generated_by": "formal-sva/fv_rules.py",
+            "skill_version": SKILL_VERSION, "location": str(TEMPLATE_DIR), "files": files,
+            "rules_sha256": sha256_text(canonical_json(files)), "materialized": False}
+
+
 def generate(manifest: dict[str, Any], force: bool = False,
-             quiet: bool = False) -> dict[str, Any]:
+             quiet: bool = False, materialize: bool | None = None) -> dict[str, Any]:
+    if materialize is None:
+        materialize = not is_concise(manifest)
+    if not materialize:
+        return _virtual(manifest)
     root = project_root(manifest)
     out_dir = Path(manifest["_paths"]["rules"])
     manifest_path = out_dir / "manifest.json"
@@ -132,6 +150,8 @@ def _source_values(manifest: dict[str, Any]) -> dict[str, str]:
 
 
 def ensure(manifest: dict[str, Any], quiet: bool = True) -> dict[str, Any]:
+    if is_concise(manifest):
+        return _virtual(manifest)
     path = Path(manifest["_paths"]["rules"]) / "manifest.json"
     if not path.is_file():
         return generate(manifest, quiet=quiet)
@@ -192,6 +212,8 @@ def ensure_consistent(manifest: dict[str, Any], quiet: bool = True) -> dict[str,
 
 
 def rules_hash(manifest: dict[str, Any]) -> str:
+    if is_concise(manifest):
+        return str(_virtual(manifest)["rules_sha256"])
     path = Path(manifest["_paths"]["rules"]) / "manifest.json"
     if not path.is_file():
         return ""
@@ -202,6 +224,8 @@ def rules_hash(manifest: dict[str, Any]) -> str:
 
 
 def check(manifest: dict[str, Any]) -> list[str]:
+    if is_concise(manifest):
+        return []
     path = Path(manifest["_paths"]["rules"]) / "manifest.json"
     if not path.is_file():
         return [f"rule manifest missing: {path}"]

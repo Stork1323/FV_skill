@@ -186,19 +186,23 @@ def executable(cfg: dict[str, Any]) -> str | None:
     exe = cfg.get("executable")
     if not exe:
         return None
-    found = shutil.which(str(exe))
-    if found:
-        return found
-    if cfg.get("kind") == "q3aformal":
-        for alt in Q3AFORMAL_NAMES:
-            found = shutil.which(alt)
-            if found:
-                return found
-        for d in _q3aformal_search_dirs(cfg):
-            for name in (str(exe), *Q3AFORMAL_NAMES):
-                cand = d / name
-                if cand.is_file() and os.access(cand, os.X_OK):
-                    return str(cand)
+    exe = os.path.expanduser(str(exe))
+    if cfg.get("kind") != "q3aformal":
+        return shutil.which(exe)
+    # Q3AFORMAL: an explicit path wins, then the configured search paths and
+    # Q3AFORMAL_HOME, and only then PATH.  The frontend and the backend use this
+    # same resolution, so they always run the same build.
+    if os.sep in exe:
+        return exe if os.path.isfile(exe) and os.access(exe, os.X_OK) else None
+    for d in _q3aformal_search_dirs(cfg):
+        for name in (exe, *Q3AFORMAL_NAMES):
+            cand = d / name
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+    for name in (exe, *Q3AFORMAL_NAMES):
+        found = shutil.which(name)
+        if found:
+            return found
     return None
 
 

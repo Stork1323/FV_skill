@@ -620,7 +620,10 @@ def write_extraction_artifacts(manifest: dict[str, Any], doc: dict[str, Any]) ->
             lines.append(str(item.get('text','')).rstrip())
             lines.append("```")
             lines.append("")
-    write_text(sva_md, "\n".join(lines).rstrip() + "\n")
+    from fv_common import is_engine_target
+    engine_target = is_engine_target(manifest)
+    if not engine_target:
+        write_text(sva_md, "\n".join(lines).rstrip() + "\n")
     # Human-readable compulsory SVA requirements (also present in requirements.json).
     req_lines = ["# Spec SVA requirements (compulsory)\n",
                  "These requirements are generated from SVA/assertions in the spec. "
@@ -638,7 +641,8 @@ def write_extraction_artifacts(manifest: dict[str, Any], doc: dict[str, Any]) ->
         req_lines.append(f"- **Evidence:** `{str(req.get('evidence','')).replace('`','')}`")
         req_lines.append("")
     sva_req_md = paths["extraction"].parent / "spec_sva_requirements.md"
-    write_text(sva_req_md, "\n".join(req_lines).rstrip() + "\n")
+    if not engine_target:
+        write_text(sva_req_md, "\n".join(req_lines).rstrip() + "\n")
     return {
         "extraction": rel_to(root, paths["extraction"]),
         "questions": rel_to(root, Path(manifest["_paths"]["reports"]) / "questions.md"),

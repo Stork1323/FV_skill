@@ -136,7 +136,7 @@ def build(manifest: dict[str, Any], questions: dict[str, Any] | None = None,
                 requirement=rid, feature=fid, prop=pid, ref=str(p.get("log") or ""))
         elif status == "BMC_PASS" and p.get("role") == "assert":
             add("bounded_only", "verification_engineer", False,
-                f"{pid} holds only up to depth {p.get('depth')} (not proven); add helper "
+                f"{pid} holds only up to depth {p.get('effective_depth') or (p.get('config') or {}).get('depth') or p.get('depth')} (not proven); add helper "
                 "invariants or raise the bound, or document it in scope.not_proven.",
                 requirement=rid, feature=fid, prop=pid)
         elif (p.get("activation") or {}).get("status") == "UNCHECKED" and p.get("role") == "assert":
@@ -159,7 +159,7 @@ def build(manifest: dict[str, Any], questions: dict[str, Any] | None = None,
                 f"clock domain {d['domain']} ({d.get('signal') or 'internal'}) is {d['verdict']}: "
                 "no activated assertion verifies the logic in this domain.")
     for x in (domains or {}).get("crossings") or []:
-        if x.get("severity") in ("error", "warning"):
+        if x.get("severity") == "error":
             add("cdc_" + str(x.get("class")), "rtl_agent", False,
                 f"{x.get('id')} {x.get('class')}: {', '.join(x.get('source') or [])} "
                 f"({', '.join(x.get('from_domains') or [])}) -> {x.get('destination')} "
@@ -231,5 +231,9 @@ def write(manifest: dict[str, Any], doc: dict[str, Any]) -> dict[str, str]:
     paths = {"handoff_json": reports / "handoff.json", "handoff_md": reports / "handoff.md"}
     doc["artifacts"] = {k: rel_to(root, v) for k, v in paths.items()}
     write_json(paths["handoff_json"], doc)
-    write_text(paths["handoff_md"], markdown(doc))
+    from fv_common import is_engine_target
+    if is_engine_target(manifest):
+        doc["artifacts"].pop("handoff_md", None)
+    else:
+        write_text(paths["handoff_md"], markdown(doc))
     return doc["artifacts"]

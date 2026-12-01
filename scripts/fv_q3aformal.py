@@ -108,24 +108,21 @@ class Q3AConstructError(Exception):
 # -- executable and version ---------------------------------------------------------------------
 
 def resolve_executable(cfg: dict[str, Any] | None = None) -> str:
-    """Configured executable, then q3aformal-sourcecheck, then q3aformal."""
-    names: list[str] = []
-    configured = str((cfg or {}).get("executable") or "").strip()
-    if configured:
-        names.append(os.path.expanduser(configured))
-    names.extend(["q3aformal-sourcecheck", "q3aformal"])
-    tried: list[str] = []
-    for name in dict.fromkeys(names):
-        found = shutil.which(name)
-        if found:
-            return found
-        tried.append(name)
+    """Same resolution as the frontend (fv_tools.executable): explicit path,
+    search_paths / Q3AFORMAL_HOME, then PATH."""
+    from fv_tools import executable
+    cfg = dict(cfg or {})
+    cfg["kind"] = "q3aformal"
+    cfg.setdefault("executable", "q3aformal-sourcecheck")
+    found = executable(cfg)
+    if found:
+        return found
     raise FvError(
         "BACKEND_UNAVAILABLE: Q3AFORMAL executable not found (tried "
-        + ", ".join(repr(t) for t in tried)
-        + "). Install Q3AFORMAL (python3 install.py from its release) and put "
-        "q3aformal-sourcecheck or q3aformal on PATH, or set backends.q3aformal.executable "
-        "in formal/tools.json."
+        + repr(cfg.get("executable")) + ", q3aformal-sourcecheck, q3aformal in search_paths, "
+        "Q3AFORMAL_HOME and PATH). Install Q3AFORMAL (python3 install.py from its release) and put "
+        "q3aformal-sourcecheck or q3aformal on PATH, or set Q3AFORMAL_HOME or "
+        "backends.q3aformal.executable/search_paths in formal/tools.json."
     )
 
 
@@ -1261,7 +1258,7 @@ class _Run:
         if self.mode not in ("assert", "cover", "assume"):
             self.mode = "assert"
         self.depth = max(1, int(depth or prop.get("depth") or formal.get("depth") or 12))
-        self.timeout_s = max(1, int(timeout_s or cfg.get("timeout_s") or formal.get("timeout_s") or 300))
+        self.timeout_s = max(1, int(timeout_s or formal.get("timeout_s") or cfg.get("timeout_s") or 300))
         self.started = time.time()
         self.deadline = self.started + self.timeout_s
         want = formal.get("induction", True) if induction is None else induction
@@ -1691,14 +1688,16 @@ class _Run:
             result["vacuity_detail"] = detail
             return
         if act["reach"] == "INCONCLUSIVE":
-            status, why = self.error_for(act)
+            # Keep the verdict: the run-level ACT-* cover of the same trigger decides
+            # activation (fv_coverage.apply_activation). If that cover is not reached
+            # either, the assertion is "activation UNCHECKED", which blocks signoff.
+            # Turning a clean pass into TIMEOUT here hid 41 passing assertions on the
+            # validation IPs although their ACT-* covers were COVERED.
+            _status, why = self.error_for(act)
             result["vacuity"] = "INCOMPLETE"
             detail["status"] = "INCOMPLETE"
+            detail["reason"] = f"in-assertion activation search inconclusive ({why}); see the ACT-* cover"
             result["vacuity_detail"] = detail
-            result["pre_vacuity_status"] = result["status"]
-            result["status"] = status
-            result["error"] = (f"{result['pre_vacuity_status']} but the vacuity/activation check was "
-                               f"inconclusive: {why}")
             return
         free = self.reach("fv_q3a_act_free", "activation_cover_unrestricted", bounded_ok=False)
         env = self.reach("fv_q3a_env_rst", "env_cover", bounded_ok=False) \
@@ -1720,6 +1719,43 @@ class _Run:
         result["pre_vacuity_status"] = result["status"]
         result["status"] = "VACUOUS_PASS"
         result["error"] = f"vacuous pass: {reason}"
+
+    def activation_within_bound(self, result: dict[str, Any], bound: int) -> None:
+        """A bounded pass means something only if the trigger occurs inside the bound.
+
+        The activation witness is searched with its own (deeper) window, so a BMC_PASS
+        whose reached bound was cut short by the time budget can sit next to
+        "activation WITNESSED" although the check never saw a single trigger.
+        Re-check the activation cover with exactly the reached bound.
+        """
+        result["effective_depth"] = int(bound)
+        # Event-mask frames are global steps over every clock: the reset prefix lasts
+        # about n_cycles edges of each clock.  A bound inside it checks reset values only.
+        n_clk = max(1, len(_clock_signals(self.design)))
+        prefix = int(self.n_cycles) * n_clk
+        if result.get("status") == "BMC_PASS" and int(bound) <= prefix + 1:
+            result["pre_vacuity_status"] = "BMC_PASS"
+            result["status"] = "TIMEOUT"
+            result["error"] = (f"bounded check reached only {bound} global steps, inside the reset prefix "
+                               f"(~{prefix} steps for {n_clk} clock(s)); nothing after reset was checked. "
+                               "Raise timeout_s, narrow the configuration, or use another backend")
+            return
+        if result.get("status") != "BMC_PASS" or "fv_q3a_act" not in self.helpers["items"] \
+                or not self.helpers.get("antecedent") or self.remaining() <= 1:
+            return
+        rec = self.phase("activation_within_bound", "bounded", "fv_q3a_act", frames=int(bound),
+                         budget_s=max(5.0, min(60.0, self.remaining() / 2)))
+        detail = result.setdefault("vacuity_detail", {})
+        detail["activation_within_bound"] = rec["status"]
+        if rec["status"] in BOUNDED_NO_WITNESS:
+            result["pre_vacuity_status"] = "BMC_PASS"
+            result["status"] = "VACUOUS_PASS"
+            result["vacuity"] = "DETECTED"
+            detail["status"] = "DETECTED"
+            detail["reason"] = (f"the bounded check reached {bound} steps, but the trigger is first "
+                                f"reachable later; no checked step activated the assertion")
+            result["error"] = ("vacuous within the bound: " + detail["reason"]
+                               + "; raise the depth or the time budget")
 
     def deepen(self, name: str, label: str, top: int, reserve: float,
                first: int | None = None) -> tuple[dict[str, Any] | None, int]:
@@ -1802,6 +1838,7 @@ class _Run:
             self.vacuity_for_pass(result)
             if result["status"] == "BMC_PASS":
                 result["error"] = reason
+                self.activation_within_bound(result, bound)
             return
         if st in FAILED:
             tr = self.convert_trace(main, self.build_root / "trace.vcd")
@@ -1849,6 +1886,8 @@ class _Run:
                     self.vacuity_for_pass(result)
                     if result["status"] == "BMC_PASS":
                         result["error"] = reason
+                        if rv["kind"] == "bounded" and self.rooted_frames:
+                            self.activation_within_bound(result, self.rooted_frames)
                     return
                 else:
                     # The only counterexample starts outside reset and the reset-rooted

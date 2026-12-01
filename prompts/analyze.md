@@ -55,8 +55,13 @@ in them.
    `performance_physical`, `cdc_metastability`, `liveness_unbounded`,
    `out_of_scope`, or `needs_model` when the model is beyond this analysis. Say
    which model in `missing`.
-4. **Evidence is verbatim.** `quote` is a contiguous excerpt from the cited
-   `source` lines (`L<n>` or `L<n>-L<m>`). For a table row, quote the cell text.
+4. **Evidence is verbatim.** For ID-defined points the scaffold already holds
+   `source` and `quote` (from the inventory); keep them, or omit both and
+   `analyze` derives them from `spec_ids`. Write `source` (`L<n>` or `L<n>-L<m>`)
+   and a contiguous `quote` only for statements without an ID. Several IDs that
+   share a verdict and reason may be one item (`spec_ids: [...]`), e.g. every
+   timing-closure requirement in one `not_formalizable` item: it saves tokens and
+   keeps the report readable.
 5. **Assertions check DUT obligations; assumptions constrain inputs only.** Never
    assume a DUT output, and never assume away the behaviour you are checking.
    Every conditional assertion gets an auto activation cover. Add an explicit
@@ -81,6 +86,8 @@ in them.
                  "next": "(o_update && i_commit) ? i_period_shadow : m_period",
                  "description": "active PERIOD per spec: committed at the update boundary"}],
      "depth": 16,
+     "required_depth": 14,
+     "required_depth_reason": "PERIOD=8 wrap + prescaler 2 + 2 reset cycles + 2 margin",
      "description": "why this module is a target and which features it checks"}
   ],
   "items": [
@@ -125,6 +132,17 @@ in them.
 * `analyze` refuses a target that instantiates modules with no RTL (black
   boxes). Add the cell models to `design.json` `rtl.sources`.
 
+## Bounds (required_depth)
+
+Most model-based checks end `BMC_PASS` (bounded). A bounded pass means something only
+if the bound covers the scenario the spec describes, so for every target state
+`required_depth` (cycles of its clock) and `required_depth_reason` from the spec:
+fill and drain the FIFO, one full counter period with the prescaler, one complete
+request/acknowledge round trip, the longest timeout. Set the target `depth` at least
+that high. A property needing more than its target may set its own `required_depth`.
+`summary.md` then shows `16 ≥ 14` or **`10 < 14`** (bound short, blocks signoff).
+Derive it from the spec, never from how deep the tool happened to get.
+
 ## Spec models (auxiliary registers)
 
 Use a model when the spec defines state that the ports do not show, for example:
@@ -151,11 +169,16 @@ It updates on every clock edge and takes `reset_value` while reset is active.
    that add behaviour.
 4. Run `fv.py analyze`. Fix every error, including the contract validator errors
    per target.
-5. Run `fv.py analyze --run` for the pre-review run. For each FAIL, read the
-   counterexample (`formal/targets/<id>/formal/reports/`), then fix the property
-   or record a finding.
-6. Self-check:
+5. Run `fv.py analyze --run --jobs N` for the pre-review run. For each FAIL, read
+   `formal/reports/summary.md` (*Needs attention* and the *Counterexamples* cycle
+   tables; waveform and log are linked), then fix the property or record a finding.
+   After fixing a property, re-run only it: `fv.py analyze --run --property ID`.
+6. Measure SVA strength: `fv.py mutate --design D`. Each survivor in `mutation.md` is
+   a small RTL change no property noticed: add the missing property when the spec
+   states that behaviour; otherwise leave it (equivalent mutant, or unspecified).
+7. Self-check:
    * every Mandatory feature has assertions on its main function and at least
      one cover;
    * no item was marked not formalizable just because the behaviour is internal;
-   * every missing piece of information names its owner and a recommendation.
+   * every missing piece of information names its owner and a recommendation;
+   * every target with bounded results has `required_depth` and its reason.

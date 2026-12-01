@@ -88,6 +88,55 @@ def _parse_vcd(path: Path) -> dict[str, Any]:
     return {"max_t": max_t, "vars": vars_}
 
 
+def _fmt_val(v: str, width: int) -> str:
+    v = str(v)
+    if width <= 1 or any(c in v.lower() for c in "xz"):
+        return v
+    try:
+        return "%X" % int(v, 2)
+    except ValueError:
+        return v
+
+
+def cycle_table(vcd: dict[str, Any], signals: list[str], clock: str | None,
+                max_cycles: int = 12, max_signals: int = 10) -> dict[str, Any]:
+    """Values of the signals of interest sampled at each rising edge of the property's
+    clock (the value just before the edge, as SVA samples it), for the last cycles of
+    the trace. Signals are de-duplicated by their short name (DUT port vs harness copy)."""
+    vars_ = vcd.get("vars") or []
+    short = lambda n: str(n).split(".")[-1]
+    clk = None
+    if clock:
+        cands = [v for v in vars_ if short(v["name"]) == short(clock) and v["width"] == 1]
+        clk = min(cands, key=lambda v: v["name"].count(".")) if cands else None
+    tl_len = int(vcd.get("max_t") or 0) + 1
+    if clk:
+        tl = clk["timeline"]
+        edges = [t for t in range(1, len(tl)) if tl[t - 1] == "0" and tl[t] == "1"]
+        samples = [max(0, t - 1) for t in edges]
+    else:
+        samples = list(range(tl_len))
+    samples = samples[-max_cycles:]
+    picked: dict[str, dict[str, Any]] = {}
+    for name in signals:
+        cands = [v for v in vars_ if v["name"] == name or short(v["name"]) == short(name)]
+        if not cands:
+            continue
+        v = min(cands, key=lambda x: x["name"].count("."))
+        key = short(v["name"])
+        if key in picked or (clk is not None and key == short(clk["name"])):
+            continue
+        picked[key] = v
+        if len(picked) >= max_signals:
+            break
+    first = len(edges) - len(samples) if clk else 0
+    return {"clock": short(clk["name"]) if clk else None,
+            "cycles": [first + i + 1 for i in range(len(samples))] if clk else samples,
+            "rows": [{"signal": k, "values": [_fmt_val(v["timeline"][t] if t < len(v["timeline"]) else "?",
+                                                       v["width"]) for t in samples]}
+                     for k, v in picked.items()]}
+
+
 # SVG snapshots were removed; VCD + GTKW are the waveform evidence/debug artifacts.
 
 
@@ -524,6 +573,75 @@ def _counterexample_summary(vcd: dict[str, Any], signals: list[str], max_steps: 
     return {"times": steps, "rows": rows}
 
 
+def _wants_waveform(prop: dict[str, Any]) -> str | None:
+    """Concise policy: which properties get a waveform, and as what."""
+    status = str(prop.get("status") or "")
+    if status == "FAIL":
+        return "counterexample"
+    if status == "COVERED" and prop.get("role") == "cover" and not prop.get("auto"):
+        return "cover_witness"
+    return None
+
+
+def _generate_concise(manifest: dict[str, Any], results: dict[str, Any], root: Path,
+                      build: Path, wave_dir: Path) -> dict[str, Any]:
+    """Real solver traces only: counterexamples and explicit cover witnesses.
+
+    No synthetic VCD, no per-property signal file (the signals of interest go into
+    results.json), no index file (results.json is the index).  Stale waveforms of
+    this target's properties are removed so the folder never shows an old trace.
+    """
+    contract = None
+    cpath = Path(manifest["_paths"].get("contract", ""))
+    if cpath.is_file():
+        try:
+            contract = read_json(cpath)
+        except Exception:
+            contract = None
+    artifacts = []
+    for prop in results.get("properties") or []:
+        pid = str(prop.get("id", "?"))
+        for ext in (".vcd", ".gtkw", ".signals.json"):
+            stale = wave_dir / f"{pid}{ext}"
+            if stale.exists():
+                stale.unlink()
+        trace_kind = _wants_waveform(prop)
+        if not trace_kind:
+            continue
+        cands = [c for c in _trace_candidates(prop, root, build) if c.is_file()]
+        entry: dict[str, Any] = {"property": pid, "status": prop.get("status"),
+                                 "kind": prop.get("kind"), "role": prop.get("role")}
+        if not cands:
+            entry["note"] = "backend produced no trace file"
+            artifacts.append(entry)
+            continue
+        wave_dir.mkdir(parents=True, exist_ok=True)
+        out_vcd = wave_dir / f"{pid}.vcd"
+        out_gtkw = wave_dir / f"{pid}.gtkw"
+        try:
+            kind, note = _materialize_vcd(cands[0], out_vcd)
+            if kind not in ("trace", "fst_converted"):
+                out_vcd.unlink(missing_ok=True)
+                entry["note"] = note or "trace could not be converted to VCD"
+                artifacts.append(entry)
+                continue
+            vcd = _parse_vcd(out_vcd)
+            signals = _pick_relevant_vcd_signals(prop, vcd, manifest, contract)
+            _write_gtkw(out_gtkw, out_vcd, f"{pid} {prop.get('status')}", signals, vcd)
+            clk = prop.get("clock")
+            clk = (clk or {}).get("signal") if isinstance(clk, dict) else clk
+            entry.update({"vcd": rel_to(root, out_vcd), "gtkw": rel_to(root, out_gtkw),
+                          "vcd_source": rel_to(root, cands[0]), "vcd_kind": kind,
+                          "trace_kind": trace_kind, "evidence_class": "verification_trace",
+                          "signals_of_interest": signals,
+                          "cycle_table": cycle_table(vcd, signals, clk or (manifest.get("clock") or {}).get("signal"))})
+        except Exception as exc:  # noqa: BLE001
+            entry["error"] = str(exc)
+        artifacts.append(entry)
+    return {"schema_version": "1.0", "generated": sum(1 for a in artifacts if a.get("vcd")),
+            "artifacts": artifacts}
+
+
 def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | None = None) -> dict[str, Any]:
     root = project_root(manifest)
     results_path = Path(manifest["_paths"]["results"])
@@ -533,7 +651,11 @@ def generate_for_results(manifest: dict[str, Any], results: dict[str, Any] | Non
         results = read_json(results_path)
     build = Path(manifest["_paths"]["build"])
     reports = Path(manifest["_paths"]["reports"])
-    wave_dir = reports / "waveforms"
+    from fv_common import is_concise
+    concise = is_concise(manifest)
+    wave_dir = Path(manifest["_paths"].get("waveforms") or (reports / "waveforms"))
+    if concise:
+        return _generate_concise(manifest, results, root, build, wave_dir)
     wave_dir.mkdir(parents=True, exist_ok=True)
     contract = None
     cpath = Path(manifest["_paths"].get("contract", ""))

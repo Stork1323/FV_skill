@@ -439,11 +439,22 @@ class MockedQ3A(_FakeQ3ABase):
         self.assertEqual(r["status"], "VACUOUS_PASS")
 
     def test_inconclusive_activation_blocks_proven(self):
+        # The adapter keeps the verdict but marks vacuity INCOMPLETE ...
         r = self.run_prop("PRP-001", "assert", {
             "fv_prp_001": {"status": "PROVEN"},
             "fv_q3a_act": {"status": "RESOURCE_LIMIT"},
         }, cfg={"bounded_fallback": True})
-        self.assertNotEqual(r["status"], "PROVEN")
+        self.assertEqual(r["vacuity"], "INCOMPLETE")
+        # ... and the run-level activation check decides: without a reached ACT-* cover
+        # the assertion is never "witnessed" (activation UNCHECKED blocks signoff).
+        from fv_coverage import apply_activation
+        for act_status in ("TIMEOUT", "NOT_REACHED_WITHIN_BOUND"):
+            prop = {**r, "id": "PRP-001", "role": "assert", "kind": "always",
+                    "when": "req", "expr": "ack"}
+            act = {"id": "ACT-001", "role": "cover", "kind": "cover", "expr": "req",
+                   "auto": True, "activates": "PRP-001", "status": act_status}
+            apply_activation([prop, act])
+            self.assertNotEqual(prop["activation"]["status"], "WITNESSED", act_status)
 
     def test_unknown_and_budget(self):
         r = self.run_prop("PRP-001", "assert", {"fv_prp_001": {"status": "UNKNOWN"}},
@@ -1133,3 +1144,35 @@ class LiveQ3A(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class BoundedPassActivationTests(unittest.TestCase):
+    """A BMC_PASS counts only if the reached bound is past reset and contains a trigger."""
+
+    def _run(self, act_status: str, clocks: int = 1, n_cycles: int = 2):
+        import fv_q3aformal as q
+        r = object.__new__(q._Run)
+        r.design = {"clocks": [{"signal": f"clk{i}"} for i in range(clocks)]} if clocks > 1 \
+            else {"clock": {"signal": "clk"}}
+        r.n_cycles = n_cycles
+        r.helpers = {"items": {"fv_q3a_act": "..."}, "antecedent": "req"}
+        r.remaining = lambda: 100.0
+        r.phase = lambda *a, **k: {"status": act_status}
+        return r
+
+    def test_trigger_beyond_reached_bound_is_vacuous(self) -> None:
+        res = {"status": "BMC_PASS"}
+        self._run("BOUNDED_COVER_MISS").activation_within_bound(res, 10)
+        self.assertEqual(res["status"], "VACUOUS_PASS")
+        self.assertEqual(res["effective_depth"], 10)
+
+    def test_trigger_within_bound_keeps_bmc_pass(self) -> None:
+        res = {"status": "BMC_PASS"}
+        self._run("COVERED").activation_within_bound(res, 10)
+        self.assertEqual(res["status"], "BMC_PASS")
+
+    def test_bound_inside_reset_prefix_is_not_a_pass(self) -> None:
+        res = {"status": "BMC_PASS"}
+        self._run("COVERED", clocks=2).activation_within_bound(res, 3)
+        self.assertEqual(res["status"], "TIMEOUT")
+        self.assertIn("reset prefix", res["error"])

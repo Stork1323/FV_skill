@@ -16,7 +16,10 @@ review**:
    verification target, with its native SystemVerilog, the spec point, the
    verbatim evidence, the spec models it uses and its result.
 
-A human reviews both reports and approves the SVA before the formal run counts.
+`formal/reports/summary.md` is the entry point: run mode, signoff readiness,
+features, targets, what needs attention (with counterexample tables and bound
+checks) and the SVA strength measured by mutation. A human reviews the reports
+and approves the SVA before the formal run counts.
 
 ## What it does
 
@@ -29,21 +32,24 @@ A human reviews both reports and approves the SVA before the formal run counts.
   fields become free inputs.
 - Uses **spec models** (auxiliary registers) for state the ports do not show,
   such as the committed PERIOD, a reference FIFO or cycles since the last tick.
-- Requires verbatim evidence for every point, and refuses an analysis that
-  leaves an ID-defined spec point unaccounted for.
+- Accounts for every ID-defined spec point. Verbatim evidence for those points is
+  taken from the spec inventory, so the LLM writes verdicts and SVA, not quotes.
 - Never guesses. Ambiguous, incomplete or conflicting behaviour is reported to
   its owner (spec author or spec skill, RTL designer or RTL skill, verification
-  engineer) in `formal/reports/handoff.md`.
-- Uses **Q3AFORMAL** for everything by default: it reads the RTL (interface,
-  module inventory, clocks/resets/CDC) and proves the properties. Yosys is not
-  needed.
-- Supports any number of clock and reset domains, with structural CDC analysis.
-- Runs formal checks with **Q3AFORMAL** (default), **SymbiYosys**, **Yosys** SAT
-  or a configured commercial command backend.
-- Blocks signoff on vacuous passes, unactivated assertions and features that are
-  not demonstrated.
-- Produces waveform evidence (VCD + GTKW + signal summary) and keeps a regression
-  baseline.
+  engineer) in `formal/reports/handoff.md`. It also stops (exit 4) instead of
+  guessing clocks or resets when the RTL cannot be read or has missing cells.
+- Uses **Q3AFORMAL** by default for reading the RTL and proving; **SymbiYosys**,
+  **Yosys** SAT or a commercial command backend on request.
+- Judges every bounded result against the depth the spec scenario needs
+  (`required_depth`), and blocks signoff when the bound is too short.
+- Measures SVA strength by **mutation**: small bug mutants of each target's RTL,
+  kill rate and the survivors to review (`fv.py mutate`).
+- Supports any number of clock and reset domains, with a structural CDC report
+  that recognises synchronizer cells, handshake (bundled) data and RAM crossings.
+- Blocks signoff on vacuous passes, unactivated assertions, short bounds and
+  features that are not demonstrated.
+- Writes real counterexample/cover waveforms (VCD + GTKW) only, and keeps a
+  regression baseline per target.
 
 ## Prerequisites
 
@@ -76,16 +82,23 @@ python3 scripts/fv.py doctor
 # 2) Scaffold: design.json, clocks/resets, the spec-point inventory and the RTL module list.
 #    Without --project the project (and every generated output) is the current directory;
 #    --out-dir sends generated outputs elsewhere.
+#    Exit 4 (RTL_NOT_READABLE): the RTL frontend could not elaborate the design. The message
+#    gives file:line and the `ifdef macros the RTL tests; usually add --define <SYNTH_MACRO>.
 python3 scripts/fv.py init --top <top_module> \
-  --spec /path/to/spec.md --rtl /path/to/rtl/filelist.f [--project DIR] [--out-dir DIR]
+  --spec /path/to/spec.md --rtl /path/to/rtl/filelist.f [--define MACRO] [--source cell.sv] \
+  [--project DIR] [--out-dir DIR]
 
 # 3) LLM step: fill formal/spec/spec_analysis.json following prompts/analyze.md
 
 # 4) Validate, build one formal target per module, write the two reports
 python3 scripts/fv.py analyze --design formal/design.json
 
-# 5) Optional pre-review formal run (results shown in both reports, never signoff)
-python3 scripts/fv.py analyze --design formal/design.json --run [--backend symbiyosys]
+# 5) Pre-review formal run (never signoff): targets run in parallel, one line per property.
+#    Re-check one fixed property with --property ID, one target with --target ID.
+python3 scripts/fv.py analyze --design formal/design.json --run --jobs 4 [--backend symbiyosys]
+
+# 5b) SVA strength: bug mutants of each target's RTL; survivors = behaviour no property checks
+python3 scripts/fv.py mutate --design formal/design.json
 
 # 6) Human gate (the reviewer, never the agent): review both reports, then approve
 python3 scripts/fv.py approve-sva --design formal/design.json --reviewer "<name>"
@@ -103,13 +116,15 @@ Or simply ask the agent:
 | # | Step | Command / artifact | Who |
 |---|---|---|---|
 | 1 | Check the toolchain | `fv.py doctor [--backend B]` | agent; the user decides on exit 3 |
-| 2 | Scaffold | `fv.py init ...` | agent; confirm clocks/resets, add cell models for black boxes |
+| 2 | Scaffold | `fv.py init ... [--define M] [--source F]` | agent; the user decides on exit 4; confirm clocks/resets |
 | 3 | Analyze the spec | `formal/spec/spec_analysis.json` per [prompts/analyze.md](prompts/analyze.md) | LLM |
 | 4 | Build and validate | `fv.py analyze --design D` | agent; fix every error |
-| 5 | Pre-review run | `fv.py analyze --design D --run` | agent; triage each FAIL |
-| 6 | Review and approve | both reports, then `fv.py approve-sva` | **human** |
-| 7 | Ordered run | `fv.py all --design D` | agent |
-| 8 | Report | per feature: verdicts, findings by owner, results | agent |
+| 5 | Pre-review run | `fv.py analyze --design D --run --jobs N` | agent; triage `summary.md` |
+| 6 | Re-check | `fv.py analyze --design D --run --property ID` (or `--target ID`) | agent, after fixing a property |
+| 7 | SVA strength | `fv.py mutate --design D` | agent; review survivors |
+| 8 | Review and approve | the reports, then `fv.py approve-sva` | **human** |
+| 9 | Ordered run | `fv.py all --design D [--update-baseline]` | agent |
+| 10 | Report | relay `formal/reports/summary.md` | agent |
 
 `D` is `<project>/formal/design.json`.
 
@@ -138,7 +153,13 @@ For each spec point the analysis records:
   `engineer`) and a recommendation;
 - `properties[]`: the SVA, on a named target;
 - `covered_by[]`: properties of other items that already check this point;
-- `findings[]`: what a failing property revealed, and its owner.
+- `findings[]`: what a failing property revealed, and its owner;
+- per target, `required_depth` + `required_depth_reason`: how deep the spec
+  scenario is (fill and drain a FIFO, one counter period...), used to judge
+  bounded results.
+
+For ID-defined points `source`/`quote` are pre-filled from the inventory (or
+derived when omitted), and one item may group several IDs that share a verdict.
 
 "Not visible at the top-level ports" is not a valid reason. The analysis must
 pick the sub-module where the behaviour is visible, or add a spec model.
@@ -151,19 +172,35 @@ pick the sub-module where the behaviour is visible, or add a spec model.
 - Refuses a target that instantiates modules with no RTL (black boxes).
 - Builds one engine project per target under `formal/targets/<id>/formal/`
   (requirements, contract, rendered SVA) and validates each contract.
-- Writes `formalizability.{md,json}` and `sva_catalog.{md,json}`.
+- Writes `summary`, `formalizability`, `sva_catalog` and `handoff` (`.md` + `.json`)
+  in `formal/reports/`.
 
 ### 5. Pre-review run (`analyze --run`)
 
-Runs every target and shows the results in both reports. These results are a
-preview and are never signoff-ready. For each FAIL, read the counterexample in
-`formal/targets/<id>/formal/reports/`:
+Runs every target (concurrently, sharing `--jobs`) and prints one line per
+finished property. The results are a preview, never signoff-ready. Triage from
+`formal/reports/summary.md`:
 
-- if the property misstates the spec, fix the property;
-- if the RTL or the spec is at fault, keep the property and record a finding
-  for its owner.
+- **FAIL**: the *Counterexamples* section shows the signals of interest cycle by
+  cycle; the waveform (`formal/reports/waveforms/<ID>.vcd` + `.gtkw`) and the log
+  are linked. If the property misstates the spec, fix it and re-run only that
+  property (`--property ID`); if the RTL or the spec is at fault, keep it and
+  record a finding for its owner.
+- **BMC_PASS**: the Depth column compares the reached bound with
+  `required_depth` (`16 ≥ 12`, **`10 < 12`** = bound short, blocks signoff).
+- **ERROR**: grouped by the tool's message (often an unsupported construct).
+- **STALE**: the SVA changed since the target ran.
 
 Never weaken a property to make it pass.
+
+### 5b. SVA strength (`mutate`)
+
+`fv.py mutate --design D [--target ID] [--max-mutants 20] [--timeout 60]` plants
+small bugs in each target's RTL (negated conditions, `==`/`!=`, `+`/`-`,
+constants, stuck registers and outputs) and runs the passing assertions on each
+mutant. `formal/reports/mutation.md` gives the kill rate and every survivor with
+its file:line: a behaviour no property checks, or an equivalent mutant. It is a
+quality measure of the SVA, not verification evidence.
 
 ### 6. Human approval (`approve-sva`)
 
@@ -182,8 +219,9 @@ stale.
 ### 7. Ordered run (`all`)
 
 Rebuilds every target, refuses a stale or missing approval, runs each target
-with review, and refreshes both reports with the final results. Per-target
-results and reports are under `formal/targets/<id>/formal/`.
+with review, and refreshes the reports with the final results
+(`formal/reports/summary.md` first). The per-target machine record is
+`formal/targets/<id>/formal/results/formal_results.json`.
 
 ## Key concepts
 
@@ -231,8 +269,14 @@ are in [docs/reference.md](docs/reference.md#rtl-frontend).
 ### Multi-clock / multi-reset designs
 
 - Clocks, resets and crossings are found structurally. Crossing classes:
-  `two_flop_sync`, `multi_bit_sync`, `handshake_data`, `logic_before_sync`,
-  `unsynchronized`, `async_reset_crossing`.
+  `two_flop_sync` / `multi_bit_sync` (synchronizer stages, including library
+  cells that keep the chain in one vector), `handshake_data` (data captured
+  under a synchronized strobe), `memory_crossing` (RAM written and read in
+  different domains), `related_clocks`, `possible_sync_chain` (to confirm),
+  `async_reset_crossing`, `logic_before_sync` and `unsynchronized`. Only the last
+  two go to the RTL owner.
+- Declare tied or ratio clocks with `clocks[].related_to`; optionally name library
+  synchronizer cells with `formal.cdc.sync_cells`.
 - Every property names its domain when there is more than one clock. A
   cross-domain handshake is a `response` with `response_domain`. A divided
   synchronous clock uses `source` + `divide_by`; other clocks are asynchronous.
@@ -272,12 +316,10 @@ these decision files. To enforce this, install the PreToolUse hook:
 
 ### Waveform evidence
 
-For each property the skill writes, under the target's `formal/reports/waveforms/`:
-`<PROP>.vcd`, `<PROP>.gtkw` (GTKWave save with preselected signals),
-`<PROP>.signals.json` (signals of interest and counterexample summary) and
-`index.json`. Real backend traces are used when available. Otherwise a labelled
-synthetic trace is written (`SYNTHETIC` / `NO_TRACE_AVAILABLE`); it is not
-evidence.
+Waveforms are written to `formal/reports/waveforms/` only for real solver traces:
+counterexamples and explicit cover witnesses (`<ID>.vcd` + `<ID>.gtkw` with the
+signals of interest preselected). No synthetic waveforms are produced. The same
+signals, sampled per clock cycle, appear in `summary.md` for every FAIL.
 
 ## Project artifacts (target project)
 
@@ -286,24 +328,34 @@ evidence.
   <spec>, <rtl>                         inputs (read-only, hashed for provenance)
   formal/
     design.json, tools.json             configuration (commit)
+    .gitignore                          written by init: ignores the work area below
     spec/
       spec_analysis.json                LLM analysis: verdicts, reasons, missing info, targets, SVA (commit)
       spec_points.md                    generated spec-point inventory
       rtl_modules.json                  generated target candidates and ports
       sva_approval.json                 human approval of the SVA (commit)
-    schemas/domains.json                clocks, resets, signal domains, crossings
-    reports/
+    regression/<target>.json            regression baseline per verification target (commit)
+    reports/                            the only files a human needs
+      summary.md / .json                start here: verdict, features, targets, what needs attention
       formalizability.md / .json        report 1: what can / cannot become SVA, and why
       sva_catalog.md / .json            report 2: every SVA with its spec trace and result
-      handoff.md / .json                items for the spec, RTL and verification owners
+      handoff.md / .json                open items for the spec, RTL and verification owners
       cdc.md / .json                    clock/reset domains and crossings
-      backend_decision.json             written when the backend is unavailable
-    targets/<id>/formal/                generated engine project per target (regenerated)
-      design.json, spec/requirements.md, schemas/formal_contract.json
-      src/generated/                    rendered SVA and harness
-      results/, reports/                results, report, waveforms, review, regression
-    rules/ build/ state/                regenerated; do not edit or commit
+      mutation.md / .json               SVA strength: mutants killed, survivors (after `fv.py mutate`)
+      junit.xml                         CI result, one suite per target
+      waveforms/<ID>.vcd / .gtkw        real counterexamples and cover witnesses only
+      backend_decision.json             written only when the backend is unavailable
+    targets/<id>/formal/                work area: engine project per target (regenerated)
+      design.json, schemas/formal_contract.json, src/generated/, results/formal_results.json
+    build/ state/ schemas/              work area (regenerated)
 ```
+
+`formal.artifacts` in `design.json` selects the output policy. `"concise"` (the
+default of this flow) writes the reports above and keeps the work area minimal:
+no rule copies, no per-target report copies, no synthetic waveforms, and the
+backend work directories and logs of passing properties are deleted after each
+run (failing, vacuous, timed-out and unknown ones are kept for triage).
+`"full"` keeps every intermediate file for debugging; the legacy flow uses it.
 
 With `--out-dir`, generated files (reports, targets, inventory, schemas, build,
 state) go under that directory instead of the project. The authored files,
@@ -331,13 +383,14 @@ skills/formal-sva/
     fv_tools.py                         backend selection and the exit-3 decision
     fv_waveform.py                      VCD + GTKW evidence
     fv_review.py / fv_regress.py        review and regression
+    fv_mutate.py                        mutation testing (SVA strength)
     fv_extract.py                       legacy requirement extraction
     fv_*.py                             supporting utilities
   prompts/
     analyze.md                          spec-analysis prompt (default flow)
     contract.md, extract.md             legacy flow prompts
   hooks/guard_human_gates.py            PreToolUse hook for the human gates
-  rules/                                rule templates copied into projects
+  rules/                                policy rules (read from the skill; copied into projects only in full mode)
   schemas/formal_contract.schema.json   contract schema
   templates/                            contract and pattern templates
   examples/
@@ -345,7 +398,8 @@ skills/formal-sva/
     dual_clock/                         multi-clock fixture
     cdc_handshake/                      two-domain handshake with reset ordering
   tests/                                unit, integration and live-backend tests
-  docs/                                 reference, validation, reports, Q3TUI integration
+  docs/                                 reference, legacy flow, validation, reports, Q3TUI integration
+  reviews/                              validation report, Q3AFORMAL issue report and repros
 ```
 
 ## Useful commands
@@ -357,8 +411,16 @@ python3 scripts/fv.py doctor [--backend symbiyosys]
 # Validate and report only, without building targets
 python3 scripts/fv.py analyze --design formal/design.json --no-build
 
-# Pre-review run with a specific backend
-python3 scripts/fv.py analyze --design formal/design.json --run --backend q3aformal --jobs 2
+# Pre-review run with a specific backend; re-run one target or one property
+python3 scripts/fv.py analyze --design formal/design.json --run --backend q3aformal --jobs 4
+python3 scripts/fv.py analyze --design formal/design.json --run --target fifo
+python3 scripts/fv.py analyze --design formal/design.json --run --property PRP-FIFO-003-01
+
+# Re-read the spec/RTL after adding defines or cell models (keeps the analysis)
+python3 scripts/fv.py analyze --design formal/design.json --refresh-inventory
+
+# SVA strength by mutation
+python3 scripts/fv.py mutate --design formal/design.json --target fifo --max-mutants 20
 
 # Ambiguity/gap handoff for the spec and RTL owners
 python3 scripts/fv.py handoff --design formal/design.json
@@ -382,15 +444,16 @@ Full command, file-format and status tables are in
 ## Legacy flow
 
 The earlier flow (extract `requirements.md`, hand-write a contract, then
-`validate`/`render`/`run`) is still available with
-`init --legacy-extraction`, but it is not the default. Its commands (`extract`,
-`prepare`, `validate`, `render`, `run`, `review`, `catalog`, `regress`) work
-on a single contract at `formal/schemas/formal_contract.json`.
+`validate`/`render`/`run`) is still available with `init --legacy-extraction`,
+but it is not the default. See [docs/legacy.md](docs/legacy.md).
 
 ## Caveats / limits
 
 - **Bounded vs proven**: `BMC_PASS` is bounded; only `PROVEN` is a proof.
-  `NOT_REACHED_WITHIN_BOUND` does not prove a cover unreachable.
+  `NOT_REACHED_WITHIN_BOUND` does not prove a cover unreachable. A bounded result
+  is only as good as `required_depth`, which the analysis derives from the spec.
+- **Mutation** measures the SVA, not the design; survivors can be equivalent
+  mutants.
 - **Pre-review results** are a preview. A point counts as verified only after
   approval and the ordered run.
 - **Q3AFORMAL**: it cannot constrain the first cycle, so reset-dependent checks
@@ -400,8 +463,11 @@ on a single contract at `formal/schemas/formal_contract.json`.
 - **Configuration**: only the parameters chosen per target are checked;
   top-level parameters must be integers.
 - **CDC**: crossings are classified structurally; metastability, MTBF and RDC
-  ordering are not proven. The Q3AFORMAL frontend works per signal, so it can
-  list a few more crossings than a bit-level (Yosys) netlist.
+  ordering are not proven. The Q3AFORMAL frontend abstracts multi-bit registers,
+  so some synchronizers are reported as `possible_sync_chain` to confirm.
+- **Run time**: each property gets the full `formal.timeout_s` budget when the
+  solver does not finish; large targets can take hours on Q3AFORMAL.
+- **Validation status** on 21 real IPs: [reviews/formal-sva-validation-2026-11-29.md](reviews/formal-sva-validation-2026-11-29.md).
 - **Unbounded liveness** cannot be formalized in the portable subset.
 - **Commercial backends**: live qualification needs a licensed environment and is
   reported separately from mocked tests.

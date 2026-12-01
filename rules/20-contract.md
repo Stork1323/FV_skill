@@ -1,5 +1,9 @@
 # Contract rules
 
+In the spec-analysis flow each target's contract is generated from
+`spec_analysis.json`; rules 1-4 apply to the legacy flow (`init
+--legacy-extraction`), rules 5-12 to both.
+
 1. The contract is `formal/schemas/formal_contract.json`, the only file that
    turns extracted requirements into properties.
 2. Every requirement from `formal/spec/requirements.json` appears exactly once,
@@ -24,7 +28,8 @@
    `cover`. Roles: `assert`, `assume`, `cover`.
 8. `response` needs integer delays with `1 <= min <= max <= 64` and a recorded
    bound source. `stability` needs `cycles >= 1`.
-9. `reset_value` is checked while reset is active and uses no history function.
+9. `reset_value` uses no history function. With an async reset it is checked while reset
+   is active; with a sync reset, on the edge after a sampled reset cycle.
    `scope.reset_plan` defaults to `free` (reset may re-assert after the initial
    sequence); `initial_only` needs a reason.
 10. `scope.configuration` lists every top-level parameter at its resolved value.

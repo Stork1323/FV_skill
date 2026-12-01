@@ -33,7 +33,10 @@ from pathlib import Path
 from typing import Any
 
 from fv_common import (
+    SKILL_ROOT,
     FvError,
+    artifact_mode,
+    is_concise,
     load_manifest,
     normalize_text,
     output_root,
@@ -47,6 +50,7 @@ from fv_common import (
 )
 
 ANALYSIS_SCHEMA_VERSION = "2.0"
+SKILL_PROMPT = SKILL_ROOT / "prompts" / "analyze.md"
 KINDS = ("feature", "requirement", "assertion", "coverage", "invariant", "statement", "assumption")
 VERDICTS = ("formalizable", "partially_formalizable", "not_formalizable")
 REASON_CLASSES = (
@@ -131,6 +135,8 @@ def inventory(spec_text: str, prefixes: tuple[str, ...] = DEFAULT_ID_PREFIXES) -
     lines = spec_text.splitlines()
     pref = "|".join(re.escape(p) for p in prefixes)
     row_re = re.compile(rf"^\|\s*`?((?:{pref})-[A-Z0-9-]*\d+[A-Z]?)`?\s*\|")
+    id_re = re.compile(rf"\b((?:{pref})-[A-Z0-9-]*\d+[A-Z]?)\b")
+    multi_re = re.compile(rf"^\|\s*([^|]*\b(?:{pref})-[A-Z0-9-]*\d+[A-Z]?\b[^|]*)\|")
     bullet_re = re.compile(rf"^\s*(?:[-*]|\d+\.)\s+\**`?((?:{pref})-[A-Z0-9-]*\d+[A-Z]?)`?\**[\s:.,]")
     head_re = re.compile(rf"^#{{1,6}}\s+`?((?:{pref})-[A-Z0-9-]*\d+[A-Z]?)`?\b")
     points: list[dict[str, Any]] = []
@@ -148,6 +154,23 @@ def inventory(spec_text: str, prefixes: tuple[str, ...] = DEFAULT_ID_PREFIXES) -
         if hm:
             current_heading = hm.group(2)
         m = row_re.match(s) or bullet_re.match(s) or head_re.match(s)
+        mm = None if m else multi_re.match(s)
+        ids_in_cell = id_re.findall(mm.group(1)) if mm else []
+        if mm and len(ids_in_cell) > 1 and len(re.sub(r"[`*\s/,;&]|and", "", mm.group(1))) <= \
+                sum(len(x) for x in ids_in_cell):
+            # "| SVA-001 / COV-001 | ..." : a first cell that lists only IDs.
+            cells = [c.strip() for c in s.strip().strip("|").split("|")]
+            text = cells[1] if len(cells) > 1 else s.strip()
+            for pid in ids_in_cell:
+                if pid in seen:
+                    continue
+                seen.add(pid)
+                prefix = pid.split("-")[0]
+                kind = {"FEAT": "feature", "SVA": "assertion", "ASSERT": "assertion",
+                        "PROP": "assertion", "COV": "coverage", "INV": "invariant"}.get(prefix, "requirement")
+                points.append({"id": pid, "class": "defined", "kind": kind, "line": i,
+                               "section": section_of(lines, i), "text": text[:400]})
+            continue
         if m:
             pid = m.group(1)
             if pid not in seen:
@@ -176,6 +199,15 @@ def inventory(spec_text: str, prefixes: tuple[str, ...] = DEFAULT_ID_PREFIXES) -
 
 
 # -- validation -----------------------------------------------------------------------------------
+
+def _quote_of(lines: list[str], point: dict[str, Any]) -> str:
+    """The inventory text of a point, as a verbatim excerpt of its line."""
+    text = str(point.get("text") or "").strip()
+    line = lines[point["line"] - 1] if 0 < point["line"] <= len(lines) else ""
+    if text and _norm(text) in _norm(line):
+        return text[:300]
+    return line.strip().strip("|").strip()[:300]
+
 
 def _line_range(raw: Any) -> tuple[int, int] | None:
     m = re.match(r"^\s*L?(\d+)(?:\s*[-\u2013]\s*L?(\d+))?\s*$", str(raw or ""), re.I)
@@ -217,6 +249,8 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
     spath = spec_path(manifest)
     spec_text = spath.read_text(encoding="utf-8")
     lines = spec_text.splitlines()
+    prefixes = tuple((analysis.get("inventory") or {}).get("id_prefixes") or DEFAULT_ID_PREFIXES)
+    defined = {p["id"]: p for p in inventory(spec_text, prefixes) if p["class"] == "defined"}
     if str(analysis.get("schema_version")) != ANALYSIS_SCHEMA_VERSION:
         res.error("SCHEMA", "schema_version", f"must be {ANALYSIS_SCHEMA_VERSION!r}")
 
@@ -237,6 +271,16 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
             res.error("TARGET", where, "target needs `clock` and `reset` (the module's own ports)")
         if not str(t.get("description") or "").strip():
             res.warn("TARGET", where, "describe why this module is a verification target")
+        rd = t.get("required_depth")
+        if rd is not None:
+            if not isinstance(rd, int) or rd < 1:
+                res.error("REQUIRED_DEPTH", where, "required_depth must be a positive integer (cycles)")
+            elif not str(t.get("required_depth_reason") or "").strip():
+                res.error("REQUIRED_DEPTH", where, "required_depth needs required_depth_reason: the spec "
+                          "scenario it covers (e.g. 'fill the 8-entry FIFO and drain it: 8 + 8 + 2 latency')")
+            elif t.get("depth") and int(t["depth"]) < int(rd):
+                res.warn("REQUIRED_DEPTH", where, f"depth {t['depth']} is below required_depth {rd}: "
+                         "bounded results cannot reach the scenario; raise depth")
 
     from fv_tools import BackendUnavailable
     try:
@@ -305,7 +349,19 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
                     not str(f.get("finding") or "").strip():
                 res.error("FINDING", f"{where}.findings[{j}]",
                           "needs `finding`, `owner` (spec|rtl|engineer) and optionally `property`")
-        # evidence
+        # evidence: an ID-defined point's verbatim text is already in the inventory, so the
+        # author may omit source/quote (or keep the scaffold's pre-filled ones).
+        sids = [str(x) for x in it.get("spec_ids") or []]
+        if sids and all(x in defined for x in sids):
+            if not it.get("source") or not str(it.get("quote") or "").strip() \
+                    or str(it.get("quote") or "").startswith("TODO"):
+                first = defined[sids[0]]
+                lo = min(defined[x]["line"] for x in sids)
+                hi = max(defined[x]["line"] for x in sids)
+                it["source"] = f"L{lo}" if lo == hi else f"L{lo}-L{hi}"
+                it["quote"] = _quote_of(lines, first)
+                it["_evidence"] = "inventory"
+            covered_lines.update(defined[x]["line"] for x in sids)
         rng = _line_range(it.get("source"))
         quote = str(it.get("quote") or "")
         if not rng:
@@ -498,47 +554,18 @@ def undefined_modules(mods: list[dict[str, Any]], top: str) -> list[str]:
     return sorted(out)
 
 
-def scaffold(manifest: dict[str, Any], force: bool = False) -> Path:
-    """Write a skeleton spec_analysis.json with every inventory point pre-listed."""
-    path = analysis_path(manifest)
-    if path.is_file() and not force:
-        raise FvError(f"{path} exists; pass --force to overwrite the scaffold")
+def write_inventory(manifest: dict[str, Any]) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """(Re)write the generated inventory: spec_points.md and rtl_modules.json.
+
+    Never touches spec_analysis.json, so it is safe after the RTL view changed
+    (defines, cell models) or the spec was updated.
+    """
     spath = spec_path(manifest)
     text = spath.read_text(encoding="utf-8")
     inv = inventory(text)
-    try:
-        modules = rtl_modules(manifest)
-    except FvError:
-        modules = []
+    modules = rtl_modules(manifest)   # an unreadable RTL is an error, not an empty list
     write_json(output_root(manifest) / "formal" / "spec" / "rtl_modules.json",
                {"schema_version": "1.0", "modules": modules})
-    lines = text.splitlines()
-    items = []
-    for p in inv:
-        if p["class"] != "defined":
-            continue
-        items.append({
-            "id": p["id"], "kind": p["kind"], "spec_ids": [p["id"]], "feature": "",
-            "source": f"L{p['line']}", "quote": "TODO: verbatim excerpt from the cited line",
-            "statement": p["text"], "verdict": "TODO", "reason": "TODO", "reason_class": "TODO",
-            "missing": [], "target": "", "properties": [],
-        })
-    doc = {
-        "schema_version": ANALYSIS_SCHEMA_VERSION,
-        "design": {"name": manifest.get("name"), "top": manifest.get("top"),
-                   "spec": rel_to(project_root(manifest), spath),
-                   "spec_sha256": sha256_file(spath)},
-        "targets": [{"id": "top", "module": manifest.get("top"),
-                     "clock": manifest.get("clock"), "reset": manifest.get("reset"),
-                     "parameters": manifest.get("parameters") or {}, "models": [],
-                     "description": "Top-level integration properties (ports of the IP)."}],
-        "items": items,
-        "_inventory_note": (f"{len(items)} ID-defined points pre-listed; "
-                            f"{sum(1 for p in inv if p['class'] != 'defined')} normative "
-                            "statements/invariants are listed in formal/spec/spec_points.md. "
-                            "Delete this key when done."),
-    }
-    write_json(path, doc)
     md = ["# Spec points to analyze", "",
           f"Spec: `{rel_to(project_root(manifest), spath)}`", "",
           "| ID | Class | Kind | Line | Section | Text |", "|---|---|---|---:|---|---|"]
@@ -551,6 +578,58 @@ def scaffold(manifest: dict[str, Any], force: bool = False) -> Path:
         md.append(f"- `{m['module']}` ({len(m['ports'])} ports; submodules: "
                   f"{', '.join(m['submodules']) or '-'}): {ports[:600]}")
     write_text(output_root(manifest) / "formal" / "spec" / "spec_points.md", "\n".join(md) + "\n")
+    return inv, modules
+
+
+def _clean(d: Any) -> Any:
+    return {k: v for k, v in d.items() if k != "inferred"} if isinstance(d, dict) else d
+
+
+def _scaffold_top_target(manifest: dict[str, Any]) -> dict[str, Any]:
+    t = {"id": "top", "module": manifest.get("top"),
+         "clock": _clean(manifest.get("clock")), "reset": _clean(manifest.get("reset")),
+         "parameters": manifest.get("parameters") or {}, "models": [],
+         "description": "Top-level integration properties (ports of the IP)."}
+    if manifest.get("clocks"):
+        # Multi-domain: the target must declare every clock and reset, or the other
+        # domains' resets become free inputs and properties fail spuriously.
+        t["clocks"] = [_clean(c) for c in manifest["clocks"]]
+        t["resets"] = [_clean(r) for r in manifest.get("resets") or []]
+    return t
+
+
+def scaffold(manifest: dict[str, Any], force: bool = False) -> Path:
+    """Write a skeleton spec_analysis.json with every inventory point pre-listed."""
+    path = analysis_path(manifest)
+    if path.is_file() and not force:
+        raise FvError(f"{path} exists; pass --force to overwrite the scaffold "
+                      "(use `analyze --refresh-inventory` to only re-read the spec and RTL)")
+    spath = spec_path(manifest)
+    inv, _modules = write_inventory(manifest)
+    lines = spath.read_text(encoding="utf-8").splitlines()
+    items = []
+    for p in inv:
+        if p["class"] != "defined":
+            continue
+        items.append({
+            "id": p["id"], "kind": p["kind"], "spec_ids": [p["id"]], "feature": "",
+            "source": f"L{p['line']}", "quote": _quote_of(lines, p),
+            "statement": p["text"], "verdict": "TODO", "reason": "TODO", "reason_class": "TODO",
+            "missing": [], "target": "", "properties": [],
+        })
+    doc = {
+        "schema_version": ANALYSIS_SCHEMA_VERSION,
+        "design": {"name": manifest.get("name"), "top": manifest.get("top"),
+                   "spec": rel_to(project_root(manifest), spath),
+                   "spec_sha256": sha256_file(spath)},
+        "targets": [_scaffold_top_target(manifest)],
+        "items": items,
+        "_inventory_note": (f"{len(items)} ID-defined points pre-listed; "
+                            f"{sum(1 for p in inv if p['class'] != 'defined')} normative "
+                            "statements/invariants are listed in formal/spec/spec_points.md. "
+                            "Delete this key when done."),
+    }
+    write_json(path, doc)
     return path
 
 
@@ -577,6 +656,7 @@ def _target_manifest_doc(manifest: dict[str, Any], analysis: dict[str, Any],
             rtl[key] = [_abs(manifest, s) for s in rtl[key]]
     formal = dict(manifest.get("formal") or {})
     formal["backend"] = formal.get("backend", "auto")
+    formal["artifacts"] = artifact_mode(manifest)
     if t.get("depth"):
         formal["depth"] = int(t["depth"])
     doc = {
@@ -585,15 +665,20 @@ def _target_manifest_doc(manifest: dict[str, Any], analysis: dict[str, Any],
         "top": t["module"],
         "spec": {"markdown": str(spec_path(manifest))},
         "rtl": rtl,
-        "clock": t.get("clock"),
-        "reset": t.get("reset"),
+        "clock": _clean(t.get("clock")),
+        "reset": _clean(t.get("reset")),
         "parameters": t.get("parameters") or {},
         "formal": formal,
         "generated_by": "formal-sva/fv_analysis.py",
     }
+    if formal["artifacts"] == "concise":
+        # One tools.json for the project; counterexamples and cover witnesses of every
+        # target land in the project's reports/waveforms/.
+        doc["paths"] = {"tools": manifest["_paths"]["tools"],
+                        "waveforms": manifest["_paths"]["waveforms"]}
     for key in ("clocks", "resets"):
         if t.get(key):
-            doc[key] = t[key]
+            doc[key] = [_clean(x) for x in t[key]]
     return doc
 
 
@@ -613,6 +698,17 @@ def _features(analysis: dict[str, Any]) -> list[dict[str, Any]]:
     return list(feats.values())
 
 
+def _slice_hash(t: dict[str, Any], items: list[dict[str, Any]]) -> str:
+    import hashlib
+    # Bound requirements and descriptions do not change the SVA: they must not stale results.
+    meta = ("required_depth", "required_depth_reason", "description", "not_proven")
+    t2 = {k: v for k, v in t.items() if k not in meta}
+    items2 = [{**it, "properties": [{k: v for k, v in pr.items() if k != "required_depth"}
+                                    for pr in it.get("properties") or []]} for it in items]
+    blob = json.dumps({"target": t2, "items": items2}, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(blob).hexdigest()
+
+
 def engine_req_id(iid: str) -> str:
     """Requirement id usable by the engine's requirement parser."""
     return iid if re.match(r"^[A-Za-z][A-Za-z0-9_]*[-_][A-Za-z0-9_.-]+$", iid) else f"SP-{iid}"
@@ -628,22 +724,39 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     tdesign = tdir / "formal" / "design.json"
     write_json(tdesign, _target_manifest_doc(manifest, analysis, t))
     tools_src = Path(manifest["_paths"]["tools"])
-    if tools_src.is_file():
+    if tools_src.is_file() and not is_concise(manifest):
         (tdir / "formal" / "tools.json").write_text(tools_src.read_text(encoding="utf-8"), encoding="utf-8")
     tman = load_manifest(tdesign)
 
     feats = _features(analysis)
     feat_ids = {f["id"] for f in feats}
-    default_feature = next(iter(feat_ids))
+    # Items without a feature go to an explicit bucket; never borrow a real feature
+    # (that made per-target and project feature verdicts contradict each other).
+    if any(not it.get("feature") or it.get("feature") not in feat_ids
+           for it in analysis.get("items") or [] if t["id"] in item_targets(it)):
+        feats = feats + [{"id": "F-UNASSIGNED", "class": "Optional",
+                          "text": "spec points with no feature in the analysis", "source": ""}]
+        feat_ids = {f["id"] for f in feats}
+    default_feature = "F-UNASSIGNED" if "F-UNASSIGNED" in feat_ids else feats[0]["id"]
     items = [it for it in analysis.get("items") or []
              if t["id"] in item_targets(it) and it.get("verdict") != "not_formalizable"]
+    # A target judges only the features it checks; features of other targets are judged
+    # once, over all targets, in the project report (otherwise every target lists every
+    # other feature as NOT_CHECKED and blocks signoff for nothing).
+    used = {it.get("feature") if it.get("feature") in feat_ids else default_feature for it in items}
+    if used:
+        feats = [f for f in feats if f["id"] in used]
+        feat_ids = {f["id"] for f in feats}
     spath = spec_path(manifest)
     reqs = []
     for it in items:
         reqs.append({
             "id": engine_req_id(it["id"]), "title": (it.get("title") or it.get("statement") or it["id"])[:80],
             "feature": it.get("feature") if it.get("feature") in feat_ids else default_feature,
-            "category": it.get("kind"), "text": it.get("statement") or it.get("quote"),
+            "category": ("coverage" if {p.get("role") for p in it.get("properties") or []
+                                        if str(p.get("target") or it.get("target")) == t["id"]} == {"cover"}
+                         else it.get("kind")),
+            "text": it.get("statement") or it.get("quote"),
             "source": it.get("source"), "evidence": it.get("quote"), "clarity": "clear",
             "proposed": "always", "owner": "verification_engineer", "blocking": False,
         })
@@ -661,7 +774,7 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
         mine = [p for p in it.get("properties") or [] if str(p.get("target") or it.get("target")) == t["id"]]
         ids = []
         for p in mine:
-            q = {k: v for k, v in p.items() if k != "target"}
+            q = {k: v for k, v in p.items() if k not in ("target", "required_depth")}
             q["req"] = engine_req_id(it["id"])
             q.setdefault("feature", it.get("feature") if it.get("feature") in feat_ids else default_feature)
             q.setdefault("evidence", evidence)
@@ -669,9 +782,15 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
             properties.append(q)
             ids.append(q["id"])
         roles = {p.get("role") for p in mine}
+        # Each target checks its own slice of the item. Being checked on two targets is not
+        # "partial": only the analysis verdict says that. A slice that only has covers is a
+        # reachability obligation on this target (requirement category "coverage").
         if roles == {"assume"}:
             disp = "assumption"
-        elif it.get("verdict") == "partially_formalizable" or len(item_targets(it)) > 1:
+        elif roles == {"cover"}:
+            disp = "formalized"     # this slice is a reachability obligation; partiality is
+                                    # reported once, at item level, by the analysis
+        elif it.get("verdict") == "partially_formalizable":
             disp = "partially_formalized"
         else:
             disp = "formalized"
@@ -700,10 +819,22 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     iface_params = (bundle.get("interface") or {}).get("parameters") or {}
     params = dict(iface_params)
     params.update(t.get("parameters") or {})
+    apath = analysis_path(manifest)
     contract = {
         "schema_version": "1.0",
-        "design": {"name": t["module"], "top": t["module"], "clock": t.get("clock"),
-                   "reset": t.get("reset"), "parameters": params,
+        "provenance": {
+            "model": str((analysis.get("provenance") or {}).get("model")
+                         or "LLM author of formal/spec/spec_analysis.json"),
+            "prompt_versions": {"analyze.md": sha256_file(SKILL_PROMPT) if SKILL_PROMPT.is_file() else ""},
+            # Hash of this target's own slice of the analysis, so editing an item of
+            # another target does not make this target's results stale.
+            "input_hashes": {"target_analysis_sha256": _slice_hash(t, items),
+                             "spec_sha256": sha256_file(spath)},
+            "validation_feedback": [], "repair_history": [],
+            "generated_by": "formal-sva/fv_analysis.py (target " + t["id"] + ")",
+        },
+        "design": {"name": tman.get("name") or t["module"], "top": t["module"],
+                   "clock": _clean(t.get("clock")), "reset": _clean(t.get("reset")), "parameters": params,
                    "notes": str(t.get("description") or "")[:300] or f"verification target {t['id']}"},
         "requirements": creqs,
         "properties": properties,
@@ -715,7 +846,7 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     }
     for key in ("clocks", "resets"):
         if t.get(key):
-            contract["design"][key] = t[key]
+            contract["design"][key] = [_clean(x) for x in t[key]]
     if t.get("models"):
         contract["models"] = t["models"]
     write_json(contract_path, contract)
@@ -731,8 +862,9 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     try:
         from fv_render import render
         render(tman, contract_path, None, quiet=True)
-        from fv_catalog import write_catalog
-        write_catalog(tman, results=None)
+        if not is_concise(tman):
+            from fv_catalog import write_catalog
+            write_catalog(tman, results=None)
     except FvError as exc:
         out["errors"].append(f"render: {exc}")
     return out
@@ -751,19 +883,32 @@ def _sva_blocks(checker_text: str) -> dict[str, str]:
 
 # -- reports --------------------------------------------------------------------------------------
 
+def target_results(manifest: dict[str, Any], tid: str) -> tuple[dict[str, Any] | None, bool]:
+    """(results, stale) of one target. Results of an older contract are stale: they
+    describe other properties and must not be reported as the current status."""
+    rpath = target_dir(manifest, tid) / "formal" / "results" / "formal_results.json"
+    if not rpath.is_file():
+        return None, False
+    try:
+        res = read_json(rpath)
+    except FvError:
+        return None, False
+    cpath = target_dir(manifest, tid) / "formal" / "schemas" / "formal_contract.json"
+    current = sha256_file(cpath) if cpath.is_file() else ""
+    return res, bool(current) and (res.get("contract") or {}).get("sha256") != current
+
+
 def _results_by_property(manifest: dict[str, Any], analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     for t in analysis.get("targets") or []:
-        rpath = target_dir(manifest, t["id"]) / "formal" / "results" / "formal_results.json"
-        if rpath.is_file():
-            try:
-                res = read_json(rpath)
-            except FvError:
-                continue
-            for p in res.get("properties") or []:
-                out[str(p.get("id"))] = {"status": p.get("status"), "target": t["id"],
-                                         "activation": (p.get("activation") or {}).get("status"),
-                                         "backend": (res.get("backend") or {}).get("name")}
+        res, stale = target_results(manifest, t["id"])
+        if res is None or stale:
+            continue
+        for p in res.get("properties") or []:
+            out[str(p.get("id"))] = {"status": p.get("status"), "target": t["id"],
+                                     "activation": (p.get("activation") or {}).get("status"),
+                                     "backend": (res.get("backend") or {}).get("name"),
+                                     "depth": (p.get("config") or {}).get("depth") or p.get("depth")}
     return out
 
 
@@ -785,6 +930,22 @@ def _item_status(item: dict[str, Any], results: dict[str, dict[str, Any]]) -> st
 
 def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation: Result,
                   extra: dict[str, Any], targets: list[dict[str, Any]]) -> dict[str, Any]:
+    # A target that was not run now keeps showing its last recorded run (if its
+    # contract did not change since), so a plain `analyze` does not hide results.
+    for t in targets:
+        if t.get("run") or t.get("errors"):
+            continue
+        res, stale = target_results(manifest, t["id"])
+        if res is None:
+            continue
+        if stale:
+            t["run"] = {"overall": "STALE", "stale": True,
+                        "note": "the SVA changed since this target last ran; re-run it (--run --target)"}
+        else:
+            t["run"] = {"overall": (res.get("summary") or {}).get("overall"),
+                        "statuses": (res.get("summary") or {}).get("statuses"),
+                        "backend": (res.get("backend") or {}).get("name"),
+                        "preview": bool(res.get("sva_preview")), "from_previous_run": True}
     root = project_root(manifest)
     reports = Path(manifest["_paths"]["reports"])
     results = _results_by_property(manifest, analysis)
@@ -799,8 +960,8 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
     def feature_verdict(fid: str) -> str:
         own = next((x for x in items if x.get("id") == fid and x.get("kind") == "feature"), None)
         vs = [x.get("verdict") for x in by_feature.get(fid, [])]
-        if own and own.get("verdict") in VERDICTS and not vs:
-            return own["verdict"]
+        if own and own.get("verdict") in VERDICTS:
+            return own["verdict"]   # the analysis' own judgement of the feature
         if vs and all(v == "formalizable" for v in vs):
             return "formalizable"
         if vs and any(v in ("formalizable", "partially_formalizable") for v in vs):
@@ -861,10 +1022,14 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
 
     # SVA catalog --------------------------------------------------------------------------------
     cat_items = []
+    model_sv: dict[str, str] = {}
     for t in analysis.get("targets") or []:
         tdir = target_dir(manifest, t["id"])
         checker = tdir / "formal" / "src" / "generated" / "fv_sva_checker.sv"
-        blocks = _sva_blocks(checker.read_text(encoding="utf-8")) if checker.is_file() else {}
+        ctext = checker.read_text(encoding="utf-8") if checker.is_file() else ""
+        blocks = _sva_blocks(ctext)
+        model_sv[t["id"]] = "\n\n".join(ch.strip("\n") for ch in re.split(r"\n\s*\n", ctext)
+                                        if "// spec model" in ch)
         for it in items:
             for p in it.get("properties") or []:
                 if str(p.get("target") or it.get("target")) != t["id"]:
@@ -878,7 +1043,7 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
                     "fields": {k: p.get(k) for k in ("domain", "when", "trigger", "expr", "response",
                                                      "response_domain", "min_delay", "max_delay",
                                                      "signal", "cycles") if p.get(k) is not None},
-                    "sva": blocks.get(pid, ""), "status": r.get("status"),
+                    "sva": blocks.get(pid, ""), "status": r.get("status"), "depth": r.get("depth"),
                     "activation": r.get("activation"), "source": it.get("source"),
                     "quote": it.get("quote"), "verdict": it.get("verdict"),
                 })
@@ -890,15 +1055,495 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
                         "by_target": {t["id"]: sum(1 for c in cat_items if c["target"] == t["id"])
                                       for t in analysis.get("targets") or []},
                         "models": len(models)},
-            "targets": [{k: t.get(k) for k in ("id", "module", "description", "parameters", "clock", "reset")}
+            "targets": [{**{k: t.get(k) for k in ("id", "module", "description", "parameters", "clock",
+                                                   "reset", "depth")},
+                         "model_sv": model_sv.get(t["id"], "")}
                         for t in analysis.get("targets") or []],
             "models": models, "properties": cat_items}
     write_json(reports / "sva_catalog.json", cdoc)
     write_text(reports / "sva_catalog.md", catalog_markdown(cdoc))
-    return {"formalizability_md": rel_to(root, reports / "formalizability.md"),
+    arts = {"formalizability_md": rel_to(root, reports / "formalizability.md"),
             "formalizability_json": rel_to(root, reports / "formalizability.json"),
             "sva_catalog_md": rel_to(root, reports / "sva_catalog.md"),
             "sva_catalog_json": rel_to(root, reports / "sva_catalog.json")}
+    arts.update(write_project_views(manifest, analysis, fdoc, targets))
+    return arts
+
+
+# -- project-level views: summary, handoff, junit ------------------------------------------------
+
+OPEN_STATUSES = ("FAIL", "ERROR", "TIMEOUT", "VACUOUS_PASS", "UNKNOWN", "NOT_REACHED_WITHIN_BOUND",
+                 "VACUOUS", "BMC_PASS")
+OWNER_GROUP = {"spec": "spec", "rtl": "rtl", "engineer": "verification", "verification": "verification"}
+
+
+def _target_results(manifest: dict[str, Any], analysis: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """Current (non-stale) results per target."""
+    out: dict[str, dict[str, Any]] = {}
+    for t in analysis.get("targets") or []:
+        res, stale = target_results(manifest, t["id"])
+        if res is not None and not stale:
+            out[t["id"]] = res
+    return out
+
+
+def _main_log(p: dict[str, Any]) -> str:
+    """The backend log that explains a property's status (proof phase first)."""
+    for key in ("induction", "bmc", "rooted_check"):
+        v = p.get(key)
+        if isinstance(v, dict) and v.get("log") and (key != "induction" or v.get("result") != "pass"):
+            return str(v["log"])
+    return str(p.get("log") or "")
+
+
+def _project_rel(manifest: dict[str, Any], tid: str, raw: Any) -> str:
+    """A path recorded inside a target project, made relative to the main project."""
+    if not raw:
+        return ""
+    p = Path(str(raw))
+    if not p.is_absolute():
+        p = target_dir(manifest, tid) / p
+    return rel_to(project_root(manifest), p)
+
+
+def write_project_views(manifest: dict[str, Any], analysis: dict[str, Any], fdoc: dict[str, Any],
+                        targets: list[dict[str, Any]]) -> dict[str, str]:
+    """summary.{md,json}, handoff.{md,json} and junit.xml for the whole project.
+
+    The per-target engine projects keep only machine files; these are the single
+    human-facing view of every target's results and open items.
+    """
+    root = project_root(manifest)
+    reports = Path(manifest["_paths"]["reports"])
+    tres = _target_results(manifest, analysis)
+    if manifest.get("clocks") or not (reports / "cdc.json").is_file():
+        try:
+            from fv_domains import analyze as analyze_domains
+            analyze_domains(manifest, write=True)
+        except Exception as exc:  # noqa: BLE001 - structural CDC is informative here
+            write_json(reports / "cdc.json", {"schema_version": "1.0", "error": str(exc), "crossings": []})
+    run_by_target = {t["id"]: t.get("run") for t in targets if t.get("run")}
+    approval = root / "formal" / "spec" / "sva_approval.json"
+    preview = any((r or {}).get("preview") for r in run_by_target.values()) or any(
+        d.get("sva_preview") for d in tres.values())
+    approved = approval.is_file()
+    if not tres:
+        mode = "not run"
+    elif preview:
+        mode = "pre-review run (preview: SVA not approved yet, never signoff)"
+    else:
+        mode = "ordered run after SVA approval"
+
+    # Properties ----------------------------------------------------------------------------
+    props: list[dict[str, Any]] = []
+    statuses: dict[str, int] = defaultdict(int)
+    for tid, doc in tres.items():
+        backend = (doc.get("backend") or {}).get("name")
+        for p in doc.get("properties") or []:
+            st = str(p.get("status") or "")
+            statuses[st] += 1
+            props.append({
+                "id": p.get("id"), "target": tid, "role": p.get("role"), "kind": p.get("kind"),
+                "auto": bool(p.get("auto")), "status": st, "backend": backend,
+                "engine": (p.get("config") or {}).get("engine"),
+                "depth": (p.get("config") or {}).get("depth") or p.get("depth"),
+                "activation": (p.get("activation") or {}).get("status"),
+                "triage": p.get("triage") or p.get("status_reason") or "",
+                "error": str(p.get("error") or "")[:400] if st in ("ERROR", "TIMEOUT", "VACUOUS_PASS") else "",
+                "cycle_table": p.get("cycle_table") if st == "FAIL" else None,
+                "waveform": _project_rel(manifest, tid, p.get("waveform_vcd")),
+                "log": "" if p.get("work_pruned") else _project_rel(manifest, tid, _main_log(p)),
+            })
+    attention = [p for p in props if p["status"] in OPEN_STATUSES]
+    bound_assess(analysis, props)
+
+    # Handoff: analysis gaps + findings + every target's open items ---------------------------
+    hitems: list[dict[str, Any]] = []
+
+    def add(group: str, kind: str, summary: str, *, item: str = "", prop: str = "", target: str = "",
+            blocking: bool = False, recommendation: str = "") -> None:
+        hitems.append({"id": f"H-{len(hitems) + 1:03d}", "group": group, "kind": kind,
+                       "blocking": blocking, "item": item, "property": prop, "target": target,
+                       "summary": summary, "recommendation": recommendation})
+
+    for it in analysis.get("items") or []:
+        for m in it.get("missing") or []:
+            add(OWNER_GROUP.get(str(m.get("from")), "verification"), "missing_information",
+                str(m.get("info") or ""), item=str(it.get("id")),
+                blocking=it.get("verdict") != "formalizable",
+                recommendation=str(m.get("recommendation") or ""))
+        for f in it.get("findings") or []:
+            add(OWNER_GROUP.get(str(f.get("owner")), "verification"), "finding",
+                str(f.get("finding") or ""), item=str(it.get("id")), prop=str(f.get("property") or ""),
+                blocking=True)
+    explained = {h["property"] for h in hitems if h["property"]}
+    for tid, doc in tres.items():
+        hpath = target_dir(manifest, tid) / "formal" / "reports" / "handoff.json"
+        if hpath.is_file():
+            try:
+                for h in (read_json(hpath).get("items") or []):
+                    kind = str(h.get("kind") or "")
+                    # A feature is judged over all targets and CDC once for the whole design
+                    # (below); a target only sees its own share of both.
+                    if kind.startswith(("feature_", "cdc_", "domain_declaration")):
+                        continue
+                    # A failure the analysis already explains (findings, with its owner) is
+                    # not sent again as a generic RTL counterexample.
+                    if str(h.get("property") or "") in explained and kind in (
+                            "counterexample", "scenario_not_reached", "tool_error", "tool_timeout"):
+                        continue
+                    if any(x["kind"] == kind and x["property"] == str(h.get("property") or "")
+                           and x["summary"] == str(h.get("summary") or "") for x in hitems):
+                        continue
+                    add(str(h.get("group") or "verification"), str(h.get("kind") or ""),
+                        str(h.get("summary") or ""), item=str(h.get("requirement") or ""),
+                        prop=str(h.get("property") or ""), target=tid, blocking=bool(h.get("blocking")))
+            except FvError:
+                pass
+    for p in attention:
+        if p["status"] in ("FAIL", "ERROR", "TIMEOUT", "VACUOUS_PASS") and p["id"] not in explained:
+            if not any(h["property"] == p["id"] and h["kind"] not in ("bounded_only",) for h in hitems):
+                add("verification", "untriaged_result", f"{p['id']} is {p['status']}: {p['triage']}",
+                    prop=str(p["id"]), target=p["target"], blocking=True)
+    feats_res = [{**f, "result": _feature_result(f, fdoc)} for f in fdoc.get("features") or []]
+    rows_by_id = {r["id"]: r for r in fdoc.get("items") or []}
+    for f in feats_res:
+        if f.get("verdict") == "not_formalizable":
+            continue
+        if f["result"] in ("FAIL", "ERROR", "TIMEOUT", "VACUOUS_PASS", "NOT_RUN"):
+            add("verification", "feature_" + f["result"].lower(),
+                f"feature {f['id']} is {f['result']} (worst result over its spec points)",
+                item=f["id"], blocking=True)
+        elif f["result"] == "BOUNDED":
+            add("verification", "feature_bounded", f"feature {f['id']} holds only within the bound "
+                "(some properties are BMC_PASS)", item=f["id"])
+        covers = [pid for i in f.get("items") or [] for pid in (rows_by_id.get(i) or {}).get("properties") or []
+                  if str(pid).upper().startswith("COV")]
+        if not covers and f["result"] != "-":
+            add("verification", "feature_no_cover", f"feature {f['id']} has no explicit cover of its main "
+                "scenario (auto activation covers only show that triggers are reachable)", item=f["id"])
+    cdc_path = reports / "cdc.json"
+    if cdc_path.is_file():
+        try:
+            xs = read_json(cdc_path).get("crossings") or []
+            for x in xs:
+                if x.get("severity") == "error":
+                    add("rtl", "cdc_" + str(x.get("class")),
+                        f"{x.get('id')} {x.get('class')}: {', '.join(x.get('source') or [])} -> "
+                        f"{x.get('destination')} ({x.get('to_domain')}), width {x.get('width')}",
+                        recommendation="confirm the crossing is safe (quasi-static, handshake, gray code) "
+                        "or fix the RTL; structural classification, not a proof")
+            # Warnings are review items for the verification engineer, one per class.
+            warn: dict[str, list[str]] = defaultdict(list)
+            for x in xs:
+                if x.get("severity") == "warning":
+                    warn[str(x.get("class"))].append(str(x.get("id")))
+            for cls, ids in sorted(warn.items()):
+                hint = {"possible_sync_chain": "the RTL frontend abstracts these multi-bit registers; "
+                        "confirm they are synchronizer cells (or set formal.cdc.sync_cells)",
+                        "multi_bit_sync": "a multi-bit value is synchronized bit by bit: confirm it is "
+                        "gray-coded or quasi-static",
+                        "async_reset_crossing": "an asynchronous reset is generated in another domain: "
+                        "confirm its release is synchronized"}.get(cls, "review the crossings in cdc.md")
+                add("verification", "cdc_" + cls, f"{len(ids)} crossing(s) classed {cls}: "
+                    + ", ".join(ids[:8]) + (" ..." if len(ids) > 8 else ""), recommendation=hint)
+        except FvError:
+            pass
+    short = [p for p in props if (p.get("bound") or {}).get("verdict") in ("SHORT", "BELOW_FLOOR")]
+    for p in short:
+        b = p["bound"]
+        add("verification", "bound_short",
+            f"{p['id']} is BMC_PASS at {b['reached']} {b['unit']}, below the "
+            + (f"required {b['required']}" if b["verdict"] == "SHORT" else f"floor {b['floor']}")
+            + " for its scenario: the check never covered it",
+            prop=str(p["id"]), target=p["target"], blocking=True,
+            recommendation="raise the target depth / timeout, reduce the configuration, or add helper "
+            "invariants for an unbounded proof")
+    undecl = sorted({p["target"] for p in props if (p.get("bound") or {}).get("verdict") == "UNDECLARED"})
+    for tid in undecl:
+        add("verification", "required_depth_undeclared",
+            f"target {tid} has bounded results but no required_depth: nobody has said how deep the "
+            "spec scenarios are, so 'BMC_PASS at N' cannot be judged", target=tid,
+            recommendation="declare targets[].required_depth with required_depth_reason in spec_analysis.json")
+    by_group: dict[str, int] = defaultdict(int)
+    for h in hitems:
+        by_group[h["group"]] += 1
+    hdoc = {"schema_version": "2.0", "generated_at": _now(), "design": analysis.get("design") or {},
+            "rule": ("formal-sva reports these items and stops. It must not answer questions, guess "
+                     "behaviour, weaken properties, or edit the spec/RTL to make checks pass."),
+            "summary": {"items": len(hitems), "blocking": sum(1 for h in hitems if h["blocking"]),
+                        "by_group": dict(by_group)},
+            "items": hitems}
+    write_json(reports / "handoff.json", hdoc)
+    write_text(reports / "handoff.md", handoff_markdown(hdoc))
+
+    # Signoff --------------------------------------------------------------------------------
+    blocking: list[str] = []
+    for tid, doc in tres.items():
+        for r in ((doc.get("signoff") or {}).get("blocking_reasons") or []):
+            blocking.append(f"{tid}: {r}")
+    for t in targets:
+        for e in t.get("errors") or []:
+            blocking.append(f"{t['id']}: {e}")
+    for p in short:
+        blocking.append(f"{p['target']}: {p['id']} bound {p['bound']['reached']} below "
+                        f"{p['bound']['required'] or p['bound']['floor']} {p['bound']['unit']}")
+    signoff_ready = bool(tres) and not preview and approved and not blocking and all(
+        (doc.get("signoff") or {}).get("signoff_ready") for doc in tres.values())
+
+    feats = feats_res
+    sdoc = {"schema_version": "1.0", "generated_at": _now(), "design": analysis.get("design") or {},
+            "run": mode, "approved": approved, "signoff_ready": signoff_ready,
+            "blocking_reasons": sorted(set(blocking)),
+            "spec_points": fdoc["summary"], "features": feats,
+            "targets": [{"id": t["id"], "module": t.get("module"), "properties": t.get("properties", 0),
+                         "errors": t.get("errors") or [], **(t.get("run") or {}),
+                         "backend": ((tres.get(t["id"]) or {}).get("backend") or {}).get("name")
+                         or (t.get("run") or {}).get("backend")}
+                        for t in targets],
+            "statuses": dict(statuses), "attention": attention,
+            "handoff": hdoc["summary"],
+            "waveforms": [p for p in props if p["waveform"]]}
+    mpath = reports / "mutation.json"
+    if mpath.is_file():
+        try:
+            mdoc = read_json(mpath)
+            fresh = []
+            for mt in mdoc.get("targets") or []:
+                cpath = target_dir(manifest, mt.get("target", "")) / "formal" / "schemas" / "formal_contract.json"
+                cur = sha256_file(cpath) if cpath.is_file() else ""
+                mt["stale"] = bool(mt.get("contract_sha256")) and mt.get("contract_sha256") != cur
+                fresh.append(mt)
+            valid = [m for mt in fresh if not mt["stale"] for m in mt.get("mutants") or []
+                     if m["status"] in ("KILLED", "SURVIVED")]
+            killed = sum(1 for m in valid if m["status"] == "KILLED")
+            sdoc["mutation"] = {"valid": len(valid), "killed": killed,
+                                "kill_rate": round(100.0 * killed / len(valid), 1) if valid else None,
+                                "stale_targets": [mt["target"] for mt in fresh if mt["stale"]]}
+        except FvError:
+            pass
+    write_json(reports / "summary.json", sdoc)
+    write_text(reports / "summary.md", summary_markdown(sdoc, has_cdc=(reports / "cdc.md").is_file()))
+
+    arts = {"summary_md": rel_to(root, reports / "summary.md"),
+            "handoff_md": rel_to(root, reports / "handoff.md")}
+    if tres:
+        from fv_run import _junit
+        suites = "".join(_junit(doc) for doc in tres.values())
+        write_text(reports / "junit.xml", f"<testsuites>\n{suites}</testsuites>\n")
+        arts["junit"] = rel_to(root, reports / "junit.xml")
+    return arts
+
+
+PROPERTY_WINDOW = {"next": 1, "always": 0, "reset_value": 0, "cover": 0}
+
+
+def _window(p: dict[str, Any]) -> int:
+    """Cycles the obligation spans after its trigger."""
+    kind = str(p.get("kind") or "")
+    if kind == "response":
+        return int(p.get("max_delay") or 1)
+    if kind == "stability":
+        return int(p.get("cycles") or 1)
+    return PROPERTY_WINDOW.get(kind, 1)
+
+
+def bound_assess(analysis: dict[str, Any], props: list[dict[str, Any]]) -> None:
+    """Judge every bounded pass against the depth the spec scenario needs (O3).
+
+    `required_depth` (cycles of the property's clock) comes from the analysis: per
+    property, else per target. On a multi-clock target the backends count global
+    steps (any clock edge), so the requirement is scaled by the number of clocks
+    (an approximation for clocks of comparable frequency). Without a declaration
+    the floor is the reset prefix + the property's own window + 1: a bound below it
+    cannot have completed a single obligation.
+    """
+    targets = {t["id"]: t for t in analysis.get("targets") or []}
+    spec_props: dict[str, dict[str, Any]] = {}
+    for it in analysis.get("items") or []:
+        for p in it.get("properties") or []:
+            spec_props[str(p.get("id"))] = {**p, "target": p.get("target") or it.get("target")}
+    for p in props:
+        if p["status"] != "BMC_PASS":
+            continue
+        sp = spec_props.get(str(p["id"])) or {}
+        t = targets.get(p["target"]) or {}
+        n_clk = max(1, len(t.get("clocks") or []) or 1)
+        cycles = int((t.get("reset") or {}).get("cycles") or 2)
+        # Fastest schedule: every clock leaves reset, then the property's own clock ticks
+        # through its window while the others may stay idle.
+        floor = cycles * n_clk + _window(sp) + 1
+        req = sp.get("required_depth") or t.get("required_depth")
+        need = int(req) * n_clk if req else None
+        reached = int(p.get("depth") or 0)
+        p["bound"] = {"reached": reached, "required": need, "floor": floor,
+                      "unit": "global steps" if n_clk > 1 else "cycles",
+                      "source": ("property" if sp.get("required_depth") else "target") if req else None}
+        if reached and reached < floor:
+            p["bound"]["verdict"] = "BELOW_FLOOR"
+        elif need is None:
+            p["bound"]["verdict"] = "UNDECLARED"
+        elif reached < need:
+            p["bound"]["verdict"] = "SHORT"
+        else:
+            p["bound"]["verdict"] = "SUFFICIENT"
+
+
+def _feature_result(f: dict[str, Any], fdoc: dict[str, Any]) -> str:
+    rows = {r["id"]: r for r in fdoc.get("items") or []}
+    ids = list(f.get("items") or []) + ([f["id"]] if f["id"] in rows else [])   # + its covered_by
+    st = [rows[i].get("status") for i in ids if rows.get(i, {}).get("status")]
+    for bad in ("FAIL", "ERROR", "TIMEOUT", "VACUOUS_PASS", "NOT_RUN"):
+        if bad in st:
+            return bad
+    if not st:
+        return "-"
+    if all(s == "PROVEN" for s in st):
+        return "PROVEN"
+    return "BOUNDED" if all(s in ("PROVEN", "BMC_PASS") for s in st) else ",".join(sorted(set(st)))
+
+
+def _mutation_line(m: dict[str, Any] | None) -> list[str]:
+    if not m:
+        return ["- **SVA strength (mutation):** not measured; run `fv.py mutate --design D`"]
+    rate = "-" if m.get("kill_rate") is None else f"{m['kill_rate']}%"
+    stale = f"; stale for {', '.join(m['stale_targets'])} (re-run mutate)" if m.get("stale_targets") else ""
+    return [f"- **SVA strength (mutation):** {rate} of {m.get('valid', 0)} RTL bug mutants killed, "
+            f"see [mutation.md](mutation.md){stale}"]
+
+
+def summary_markdown(doc: dict[str, Any], has_cdc: bool = False) -> str:
+    d = doc.get("design") or {}
+    sp = doc.get("spec_points") or {}
+    bv = sp.get("by_verdict") or {}
+    st = doc.get("statuses") or {}
+    out = [f"# Formal verification summary: {d.get('name') or d.get('top') or ''}", "",
+           f"- **Run:** {doc.get('run')}",
+           f"- **Signoff ready:** {'yes' if doc.get('signoff_ready') else 'no'}",
+           f"- **Spec points:** {sp.get('items', 0)} (formalizable {bv.get('formalizable', 0)}, "
+           f"partial {bv.get('partially_formalizable', 0)}, not formalizable {bv.get('not_formalizable', 0)})",
+           f"- **Properties:** {sp.get('properties', 0)} on {sp.get('targets', 0)} target(s)"
+           + (": " + ", ".join(f"{k} {v}" for k, v in sorted(st.items())) if st else ""),
+           *(_mutation_line(doc.get("mutation"))),
+           f"- **Open items for owners:** {(doc.get('handoff') or {}).get('items', 0)} "
+           f"({(doc.get('handoff') or {}).get('blocking', 0)} blocking), see [handoff.md](handoff.md)",
+           "",
+           "`PROVEN` is an unbounded proof. `BMC_PASS` holds only up to the stated depth; the Depth column "
+           "compares it with the spec scenario's `required_depth` (\"req. ?\" = not declared). "
+           "A pre-review run is a preview: signoff needs `approve-sva` and `fv.py all`.", "",
+           "## Features", "", "| Feature | Formalizable | Result | Spec points |", "|---|---|---|---|"]
+    for f in doc.get("features") or []:
+        text = "" if str(f.get("text") or "") == f["id"] else _md(f.get("text"))[:70]
+        out.append(f"| `{f['id']}` {text} | {VERDICT_LABEL.get(f['verdict'], f['verdict'])} | "
+                   f"**{f.get('result')}** | {len(f.get('items') or [])} |")
+    out += ["", "## Targets", "", "| Target | Module | Properties | Backend | Overall | Statuses | Regression |",
+            "|---|---|---:|---|---|---|---|"]
+    for t in doc.get("targets") or []:
+        stt = ", ".join(f"{k} {v}" for k, v in sorted((t.get("statuses") or {}).items())) or "-"
+        overall = "ERROR" if t.get("errors") else (t.get("overall") or "not run")
+        reg = t.get("regression") or {}
+        regs = reg.get("overall") or "-"
+        if reg.get("update_refused"):
+            regs += " (baseline not updated)"
+        out.append(f"| `{t['id']}` | `{t.get('module')}` | {t.get('properties', 0)} | "
+                   f"{t.get('backend') or '-'} | **{overall}** | {stt} | {regs} |")
+    att = doc.get("attention") or []
+    if att:
+        out += ["", "## Needs attention", "",
+                "Everything that is not an unbounded proof or a reached cover, with the evidence to start triage.",
+                "", "| Property | Target | Status | Depth | Triage | Evidence |", "|---|---|---|---:|---|---|"]
+        order = {s: i for i, s in enumerate(OPEN_STATUSES)}
+        groups: dict[tuple[str, str, str], list[dict[str, Any]]] = defaultdict(list)
+        for p in att:
+            # Identical tool errors (one unsupported construct breaks every property of a
+            # target) are one row, with the error text the agent must act on.
+            key = (p["target"], p["status"], p["error"]) if p["status"] == "ERROR" and p["error"] else \
+                  (p["target"], p["status"], str(p["id"]))
+            groups[key].append(p)
+        for key in sorted(groups, key=lambda k: (order.get(k[1], 99), k[0], k[2])):
+            ps = groups[key]
+            p = ps[0]
+            ids = ", ".join(f"`{x['id']}`" for x in ps[:6]) + (f" (+{len(ps) - 6})" if len(ps) > 6 else "")
+            why = p["error"] or p["triage"]
+            ev = " ".join(x for x in (f"[waveform]({_rel_from_reports(p['waveform'])})" if p["waveform"] else "",
+                                       f"[log]({_rel_from_reports(p['log'])})" if p["log"] else "") if x) or "-"
+            b = p.get("bound") or {}
+            depth = str(p.get("depth") or "-")
+            if b.get("verdict") in ("SHORT", "BELOW_FLOOR"):
+                depth = f"**{b['reached']} < {b['required'] or b['floor']}**"
+            elif b.get("verdict") == "SUFFICIENT":
+                depth = f"{b['reached']} ≥ {b['required']}"
+            elif b.get("verdict") == "UNDECLARED":
+                depth = f"{b['reached']} (req. ?)"
+            out.append(f"| {ids} | `{p['target']}` | **{p['status']}** | {depth} | "
+                       f"{_md(why)[:300]} | {ev} |")
+        fails = [p for p in att if p["status"] == "FAIL" and (p.get("cycle_table") or {}).get("rows")]
+        if fails:
+            out += ["", "## Counterexamples", "",
+                    "Signals of interest sampled at each clock edge (last cycles of the trace; hex for buses). "
+                    "Open the waveform for the full trace.", ""]
+            for p in fails[:20]:
+                ct = p["cycle_table"]
+                out += [f"**`{p['id']}`** (`{p['target']}`, clock `{ct.get('clock') or '?'}`)", "",
+                        "| Signal | " + " | ".join(str(c) for c in ct["cycles"]) + " |",
+                        "|---|" + "---:|" * len(ct["cycles"])]
+                for r in ct["rows"]:
+                    out.append(f"| `{r['signal']}` | " + " | ".join(_md(v) for v in r["values"]) + " |")
+                out.append("")
+    blk = doc.get("blocking_reasons") or []
+    if blk:
+        out += ["", "## Why this is not signoff-ready", ""] + [f"- {_md(b)}" for b in blk[:30]]
+        if len(blk) > 30:
+            out.append(f"- ... {len(blk) - 30} more in summary.json")
+    out += ["", "## Reports", "",
+            "| File | Content |", "|---|---|",
+            "| [formalizability.md](formalizability.md) | every spec point: formalizable or not, why, what is missing and from whom |",
+            "| [sva_catalog.md](sva_catalog.md) | every SVA with its spec trace, native SystemVerilog and result |",
+            "| [handoff.md](handoff.md) | open items routed to the spec, RTL and verification owners |"]
+    if has_cdc:
+        out.append("| [cdc.md](cdc.md) | clock/reset domains and clock-domain crossings |")
+    if doc.get("mutation"):
+        out.append("| [mutation.md](mutation.md) | SVA strength: bug mutants killed, survivors to review |")
+    if doc.get("waveforms"):
+        out.append(f"| [waveforms/](waveforms/) | {len(doc['waveforms'])} counterexample / cover-witness trace(s) (VCD + GTKWave) |")
+    if doc.get("targets") and any(t.get("statuses") for t in doc["targets"]):
+        out.append("| [junit.xml](junit.xml) | CI result, one test suite per target |")
+    out.append("")
+    return "\n".join(out)
+
+
+def _rel_from_reports(path: str) -> str:
+    """summary.md lives in formal/reports/: make a project-relative path clickable from there."""
+    p = str(path)
+    if p.startswith("formal/reports/"):
+        return p[len("formal/reports/"):]
+    if p.startswith("formal/"):
+        return "../" + p[len("formal/"):]
+    return p
+
+
+def handoff_markdown(doc: dict[str, Any]) -> str:
+    d = doc.get("design") or {}
+    s = doc.get("summary") or {}
+    out = [f"# Handoff: {d.get('name') or d.get('top') or ''}", "",
+           f"{s.get('items', 0)} open item(s), {s.get('blocking', 0)} blocking. {doc.get('rule')}", ""]
+    titles = {"spec": "Spec owner (spec author / spec-generation skill)",
+              "rtl": "RTL owner (RTL designer / RTL-generation skill)",
+              "verification": "Verification engineer"}
+    for group in ("spec", "rtl", "verification"):
+        rows = [h for h in doc.get("items") or [] if h["group"] == group]
+        if not rows:
+            continue
+        out += [f"## {titles[group]} ({len(rows)})", "",
+                "| ID | Blocking | Kind | Spec point / property | Item | Recommendation |",
+                "|---|---|---|---|---|---|"]
+        for h in rows:
+            ref = " / ".join(x for x in (f"`{h['item']}`" if h["item"] else "",
+                                         f"`{h['property']}`" if h["property"] else "") if x) or "-"
+            out.append(f"| {h['id']} | {'yes' if h['blocking'] else 'no'} | {h['kind']} | {ref} | "
+                       f"{_md(h['summary'])[:300]} | {_md(h.get('recommendation')) or '-'} |")
+        out.append("")
+    return "\n".join(out)
 
 
 def _md(s: Any) -> str:
@@ -938,7 +1583,8 @@ def formalizability_markdown(doc: dict[str, Any]) -> str:
                    f"{v.get('not_formalizable', 0)} |")
     out += ["", "## Features", "", "| Feature | Verdict | Spec points |", "|---|---|---|"]
     for f in doc.get("features") or []:
-        out.append(f"| `{f['id']}` {_md(f.get('text'))[:80]} | **{VERDICT_LABEL.get(f['verdict'], f['verdict'])}** | "
+        text = "" if str(f.get("text") or "") == f["id"] else _md(f.get("text"))[:80]
+        out.append(f"| `{f['id']}` {text} | **{VERDICT_LABEL.get(f['verdict'], f['verdict'])}** | "
                    f"{', '.join(f['items'])} |")
     out += ["", "## Verification targets", "",
             "| Target | Module | Properties | Models | Status | Why |", "|---|---|---:|---|---|---|"]
@@ -971,8 +1617,8 @@ def formalizability_markdown(doc: dict[str, Any]) -> str:
             out.append(f"| `{r['id']}` | {pid or '-'} | {st or '-'} | **{f.get('owner')}** | {_md(f.get('finding'))} |")
         for x in failing:
             if x["property"] not in explained:
-                out.append(f"| - | {x['property']} | {x.get('status')} | engineer | not yet triaged: read the "
-                           "counterexample in the target's report |")
+                out.append(f"| - | {x['property']} | {x.get('status')} | engineer | not yet triaged: see summary.md (Needs attention) "
+                           "for the waveform and log |")
     by_feature: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in doc.get("items") or []:
         by_feature[str(r.get("feature") or "(no feature)") if r.get("kind") != "feature" else "(features)"].append(r)
@@ -1011,7 +1657,8 @@ def formalizability_markdown(doc: dict[str, Any]) -> str:
             out.append(f"| {p['line']} | {_md(p['section'])[:40]} | {_md(p['text'])[:160]} |")
         out.append("")
     v = doc.get("validation") or {}
-    if v.get("errors") or v.get("warnings"):
+    shown_warn = [w for w in (v.get("warnings") or []) if w["code"] != "INVENTORY_NORMATIVE"]
+    if v.get("errors") or shown_warn:
         out += ["## Validation", ""]
         out += [f"- ERROR `{e['code']}` {e['where']}: {_md(e['message'])}" for e in v.get("errors") or []]
         out += [f"- WARN `{w['code']}` {w['where']}: {_md(w['message'])}"
@@ -1045,17 +1692,22 @@ def catalog_markdown(doc: dict[str, Any]) -> str:
                 out.append(f"| `{m.get('name')}` | {m.get('width')} | `{_md(m.get('next'))}` | "
                            f"{_md(m.get('description'))} |")
             out.append("")
+            if t.get("model_sv"):
+                out += ["```systemverilog", t["model_sv"], "```", ""]
         out += ["| Property | Role | Kind | Spec point | Title | Result |", "|---|---|---|---|---|---|"]
         for p in props:
             out.append(f"| `{p['id']}` | {p['role']} | {p['kind']} | `{p['item']}` | "
                        f"{_md(p.get('title'))[:90]} | {p.get('status') or '-'} |")
         out.append("")
         for p in props:
+            ids = [x for x in (p.get("spec_ids") or []) if x != p["item"]]
             out += [f"### `{p['id']}` — {_md(p.get('title'))}", "",
-                    f"- Spec point `{p['item']}` ({', '.join(p.get('spec_ids') or [])}), {p.get('source')}: "
-                    f"\"{_md(p.get('quote'))[:300]}\""]
+                    f"- Spec point `{p['item']}`" + (f" ({', '.join(ids)})" if ids else "")
+                    + f", {p.get('source')}: \"{_md(p.get('quote'))[:300]}\""]
             if p.get("status"):
-                out.append(f"- Result: **{p['status']}**"
+                bound = (f" (depth {p['depth']})" if p.get("depth") and p["status"] in
+                         ("BMC_PASS", "NOT_REACHED_WITHIN_BOUND") else "")
+                out.append(f"- Result: **{p['status']}**{bound}"
                            + (f", activation {p['activation']}" if p.get("activation") else ""))
             out += ["", "```systemverilog", p.get("sva") or "// (not rendered: see target errors)", "```", ""]
     return "\n".join(out)
@@ -1064,45 +1716,92 @@ def catalog_markdown(doc: dict[str, Any]) -> str:
 # -- top-level entry --------------------------------------------------------------------------------
 
 def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out: list[dict[str, Any]],
-                backend: str | None = None, jobs: int | None = None, quiet: bool = False) -> None:
-    """Pre-review run of every built target.
+                backend: str | None = None, jobs: int | None = None, quiet: bool = False,
+                properties: list[str] | None = None) -> None:
+    """Pre-review run of the built targets.
 
     Results are marked as a preview: the human SVA approval has not happened yet,
-    so they are never signoff-ready (compute_signoff blocks on the bypass flag).
-    A missing backend raises BackendUnavailable (exit 3, user decision).
+    so they are never signoff-ready. A missing backend raises BackendUnavailable
+    (exit 3, user decision). Targets run concurrently, sharing `jobs` workers, and
+    one line is printed per finished property. With `properties`, only those (and
+    their activation covers) run; the others keep their last results.
     """
     import os
+    import sys
+    import threading
+    import time
+    from concurrent.futures import ThreadPoolExecutor
     from fv_run import run_all
     from fv_tools import BackendUnavailable  # noqa: F401  (propagates)
-    prev = os.environ.get("FV_ALLOW_MISSING_SVA_APPROVAL")
-    os.environ["FV_ALLOW_MISSING_SVA_APPROVAL"] = "1"
+    runnable = [t for t in targets_out if not t.get("errors") and t.get("properties")]
+    if properties:
+        wanted = {str(x) for x in properties}
+        own: dict[str, list[str]] = {}
+        for t in runnable:
+            ids = {str(p.get("id")) for it in analysis.get("items") or []
+                   for p in it.get("properties") or [] if str(p.get("target") or it.get("target")) == t["id"]}
+            if ids & wanted:
+                own[t["id"]] = sorted(ids & wanted)
+        unknown = wanted - {x for v in own.values() for x in v}
+        if unknown:
+            raise FvError("unknown property id(s): " + ", ".join(sorted(unknown)))
+        runnable = [t for t in runnable if t["id"] in own]
+    else:
+        own = {}
+    total_jobs = max(1, int(jobs or (manifest.get("formal") or {}).get("jobs") or 1))
+    parallel = max(1, min(len(runnable), total_jobs))
+    per_target = max(1, -(-total_jobs // parallel))          # rounded up
+    runnable.sort(key=lambda t: -int(t.get("properties") or 0))   # longest first
+    lock = threading.Lock()
+    started = time.time()
+
+    def say(msg: str) -> None:
+        if not quiet:
+            with lock:
+                print(msg, flush=True)
+
+    def one(t: dict[str, Any]) -> None:
+        tman = load_manifest(target_dir(manifest, t["id"]) / "formal" / "design.json")
+        say(f"run: target {t['id']} ({t['module']}), {per_target} worker(s)")
+
+        def tick(r: dict[str, Any]) -> None:
+            say(f"  [{int(time.time() - started):>5}s] {t['id']}: {r.get('id')} {r.get('status')}"
+                + (f" (depth {r.get('effective_depth')})" if r.get("effective_depth") else ""))
+        try:
+            results = run_all(tman, None, None, None, per_target, None, quiet=True, with_review=True,
+                              progress=tick, properties=own.get(t["id"]),
+                              merge_previous=bool(own.get(t["id"])))
+        except FvError as exc:
+            if str(exc).startswith("BACKEND_UNAVAILABLE") or type(exc).__name__ == "BackendUnavailable":
+                raise
+            t.setdefault("errors", []).append(f"run: {exc}")
+            return
+        t["run"] = {"overall": results["summary"]["overall"],
+                    "statuses": results["summary"].get("statuses"),
+                    "backend": (results.get("backend") or {}).get("name"),
+                    "preview": True}
+
+    prev = os.environ.get("FV_PREVIEW_RUN")
+    os.environ["FV_PREVIEW_RUN"] = "1"
     try:
-        for t in targets_out:
-            if t.get("errors") or not t.get("properties"):
-                continue
-            tman = load_manifest(target_dir(manifest, t["id"]) / "formal" / "design.json")
-            if not quiet:
-                print(f"run: target {t['id']} ({t['module']})")
-            try:
-                results = run_all(tman, None, None, None, jobs, None, quiet=True, with_review=True)
-            except FvError as exc:
-                if str(exc).startswith("BACKEND_UNAVAILABLE") or type(exc).__name__ == "BackendUnavailable":
-                    raise
-                t.setdefault("errors", []).append(f"run: {exc}")
-                continue
-            t["run"] = {"overall": results["summary"]["overall"],
-                        "statuses": results["summary"].get("statuses"),
-                        "backend": (results.get("backend") or {}).get("name"),
-                        "preview": True}
+        if parallel == 1:
+            for t in runnable:
+                one(t)
+        else:
+            with ThreadPoolExecutor(max_workers=parallel) as pool:
+                for fut in [pool.submit(one, t) for t in runnable]:
+                    fut.result()
     finally:
         if prev is None:
-            os.environ.pop("FV_ALLOW_MISSING_SVA_APPROVAL", None)
+            os.environ.pop("FV_PREVIEW_RUN", None)
         else:
-            os.environ["FV_ALLOW_MISSING_SVA_APPROVAL"] = prev
+            os.environ["FV_PREVIEW_RUN"] = prev
+    sys.stdout.flush()
 
 
 def analyze(manifest: dict[str, Any], quiet: bool = False, build: bool = True,
-            run: bool = False, backend: str | None = None, jobs: int | None = None) -> dict[str, Any]:
+            run: bool = False, backend: str | None = None, jobs: int | None = None,
+            only: list[str] | None = None, properties: list[str] | None = None) -> dict[str, Any]:
     analysis = load(manifest)
     res, extra = validate(manifest, analysis)
     targets_out: list[dict[str, Any]] = []
@@ -1124,7 +1823,12 @@ def analyze(manifest: dict[str, Any], quiet: bool = False, build: bool = True,
                     d = read_json(tdesign)
                     d.setdefault("formal", {})["backend"] = backend
                     write_json(tdesign, d)
-        run_targets(manifest, analysis, targets_out, backend, jobs, quiet)
+        if only:
+            unknown = set(only) - {t["id"] for t in targets_out}
+            if unknown:
+                raise FvError("unknown target(s): " + ", ".join(sorted(unknown)))
+        run_targets(manifest, analysis, [t for t in targets_out if not only or t["id"] in only],
+                    backend, jobs, quiet, properties=properties)
     artifacts = build_reports(manifest, analysis, res, extra, targets_out)
     target_errors = sum(len(t.get("errors") or []) for t in targets_out)
     summary = {
@@ -1184,8 +1888,33 @@ def approve(manifest: dict[str, Any], reviewer: str, via: str, note: str = "") -
     return out
 
 
+def baseline_path(manifest: dict[str, Any], tid: str) -> Path:
+    """Committed regression baseline of one verification target."""
+    return project_root(manifest) / "formal" / "regression" / f"{tid}.json"
+
+
+def _regress_target(manifest: dict[str, Any], tman: dict[str, Any], tid: str,
+                    update: bool) -> dict[str, Any]:
+    from fv_regress import regress_design
+    bpath = baseline_path(manifest, tid)
+    if not bpath.is_file() and not update:
+        return {"overall": "NO_BASELINE",
+                "note": "no baseline yet: create it with `fv.py all --update-baseline` after a clean run"}
+    try:
+        doc = regress_design(tman, baseline_path=bpath, update=update, quiet=True)
+    except FvError as exc:
+        return {"overall": "ERROR", "error": str(exc)}
+    out = {"overall": "CREATED" if doc.get("baseline_created") else doc.get("overall"),
+           "baseline": rel_to(project_root(manifest), bpath),
+           "changes": (doc.get("summary") or {}).get("properties")}
+    if doc.get("update_refused"):
+        out["update_refused"] = doc["update_refused"]
+    return out
+
+
 def run_all_targets(manifest: dict[str, Any], backend: str | None = None, jobs: int | None = None,
-                    quiet: bool = False) -> dict[str, Any]:
+                    quiet: bool = False, update_baseline: bool = False,
+                    regress: bool = True) -> dict[str, Any]:
     """Ordered run after human approval: build, check approval, run every target, report."""
     from fv_pipeline import check_sva_approval
     from fv_run import run_all
@@ -1210,8 +1939,12 @@ def run_all_targets(manifest: dict[str, Any], backend: str | None = None, jobs: 
         t["run"] = {"overall": results["summary"]["overall"], "statuses": results["summary"].get("statuses"),
                     "backend": (results.get("backend") or {}).get("name"), "preview": False,
                     "signoff_ready": (results.get("signoff") or {}).get("signoff_ready")}
+        if regress:
+            t["run"]["regression"] = _regress_target(manifest, tman, t["id"], update_baseline)
     res, extra = validate(manifest, analysis)
     artifacts = build_reports(manifest, analysis, res, extra, targets)
     overall = "PASS" if all((t.get("run") or {}).get("overall") == "PASS"
+                            and ((t.get("run") or {}).get("regression") or {}).get("overall")
+                            not in ("FAIL", "ERROR")
                             for t in targets if t.get("properties")) else "FAIL"
     return {"overall": overall, "targets": targets, "artifacts": artifacts}

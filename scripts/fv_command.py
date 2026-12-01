@@ -208,7 +208,7 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
     formal = harness.get("formal") or {}
     pid = str(prop["id"])
     actual_depth = int(depth or prop.get("depth") or formal.get("depth") or 12)
-    actual_timeout = int(timeout_s or cfg.get("timeout_s") or formal.get("timeout_s") or 300)
+    actual_timeout = int(timeout_s or formal.get("timeout_s") or cfg.get("timeout_s") or 300)
     want_induction = bool(formal.get("induction", True) if induction is None else induction)
     want_induction = want_induction and bool(prop.get("induction", True))
 

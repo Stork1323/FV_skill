@@ -65,7 +65,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
                        args.force, spec=args.spec, rtl=args.rtl,
                        sources=args.source or None,
                        legacy_extraction=args.legacy_extraction,
-                       output_dir=args.out_dir, frontend=args.frontend)
+                       output_dir=args.out_dir, frontend=args.frontend,
+                       defines=args.define or None,
+                       allow_blackboxes=args.allow_blackboxes)
     if not args.project:
         print(f"project directory: {project} (current directory; pass --project to change)")
     manifest = load_manifest(path)
@@ -101,7 +103,30 @@ def _prepare_path(design: str | Path, out: str | None = None, quiet: bool = Fals
     return 0
 
 
+def _cmd_mutate(args: argparse.Namespace) -> int:
+    from fv_analysis import analyze, is_analysis_project
+    from fv_mutate import mutate
+    manifest = load_manifest(args.design)
+    if not is_analysis_project(manifest):
+        print("error: `mutate` works on the spec-analysis flow (formal/spec/spec_analysis.json)",
+              file=sys.stderr)
+        return 2
+    doc = mutate(manifest, args.target or None, args.max_mutants, args.timeout, args.quiet)
+    analyze(manifest, quiet=True)       # refresh summary.md with the kill rate
+    s = doc.get("summary") or {}
+    print(f"mutation: {s.get('killed', 0)}/{s.get('valid', 0)} killed"
+          + (f" ({s['kill_rate']}%)" if s.get("kill_rate") is not None else "")
+          + "  report: formal/reports/mutation.md")
+    return 0
+
+
 def _cmd_prepare(args: argparse.Namespace) -> int:
+    from fv_analysis import is_analysis_project
+    if is_analysis_project(load_manifest(args.design)):
+        print("error: `prepare` belongs to the legacy requirements.md flow. In the spec-analysis flow "
+              "use `fv.py analyze --design D --refresh-inventory` to re-read the spec and RTL.",
+              file=sys.stderr)
+        return 2
     return _prepare_path(args.design, args.out, args.quiet)
 
 
@@ -568,7 +593,9 @@ def _cmd_rules(args: argparse.Namespace) -> int:
     record(manifest, "rules", extra={"rules_sha256": doc.get("rules_sha256"),
                                      "files": len(doc.get("files") or {})})
     root = project_root(manifest)
-    print(f"rules: {rel_to(root, Path(manifest['_paths']['rules']))}")
+    where = (rel_to(root, Path(manifest['_paths']['rules'])) if doc.get("materialized", True)
+             else f"{doc.get('location')} (skill rules, not copied: formal.artifacts=concise)")
+    print(f"rules: {where}")
     print(f"rules_sha256: {doc.get('rules_sha256')}")
     return 0
 
@@ -627,14 +654,22 @@ def _cmd_all(args: argparse.Namespace) -> int:
         from fv_tools import backend_name, ensure_runnable, load_tools
         tools = load_tools(manifest)
         ensure_runnable(manifest, tools, backend_name(manifest, tools, args.backend))
-        doc = run_all_targets(manifest, backend=args.backend, jobs=args.jobs, quiet=args.quiet)
+        doc = run_all_targets(manifest, backend=args.backend, jobs=args.jobs, quiet=args.quiet,
+                              update_baseline=bool(getattr(args, "update_baseline", False)),
+                              regress=not getattr(args, "no_regress", False))
         for t in doc.get("targets") or []:
             r = t.get("run") or {}
-            print(f"target {t['id']:<16} {r.get('overall', '-'):<5} {r.get('statuses') or t.get('errors') or ''}")
+            reg = (r.get("regression") or {}).get("overall")
+            print(f"target {t['id']:<16} {r.get('overall', '-'):<5} {r.get('statuses') or t.get('errors') or ''}"
+                  + (f"  regression={reg}" if reg else ""))
         a = doc.get("artifacts") or {}
         if a:
+            if a.get("summary_md"):
+                print(f"report: {a['summary_md']}  (start here)")
             print(f"report: {a.get('formalizability_md')}")
             print(f"report: {a.get('sva_catalog_md')}")
+            if a.get("handoff_md"):
+                print(f"report: {a['handoff_md']}")
         print(f"pipeline: {doc['overall']}")
         return 0 if doc["overall"] == "PASS" else 1
     result = run_pipeline(
@@ -675,6 +710,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
     from fv_analysis import analyze, scaffold
 
     manifest = load_manifest(args.design)
+    if getattr(args, "refresh_inventory", False):
+        from fv_analysis import write_inventory
+        inv, mods = write_inventory(manifest)
+        print(f"refreshed formal/spec/spec_points.md ({len(inv)} spec points) and "
+              f"formal/spec/rtl_modules.json ({len(mods)} modules); spec_analysis.json unchanged")
+        return 0
     if args.scaffold:
         path = scaffold(manifest, force=args.force)
         print(f"wrote {path}")
@@ -685,7 +726,8 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
         tools = load_tools(manifest)
         ensure_runnable(manifest, tools, backend_name(manifest, tools, args.backend))
     doc = analyze(manifest, quiet=args.quiet, build=not args.no_build, run=args.run,
-                  backend=args.backend, jobs=args.jobs)
+                  backend=args.backend, jobs=args.jobs, only=args.target or None,
+                  properties=args.property or None)
     if args.json:
         print(json.dumps(doc, indent=2, default=str))
     else:
@@ -707,8 +749,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
             for e in t.get("errors") or []:
                 print(f"  {e}")
         a = doc["artifacts"]
+        if a.get("summary_md"):
+            print(f"report: {a['summary_md']}  (start here)")
         print(f"report: {a['formalizability_md']}")
         print(f"report: {a['sva_catalog_md']}")
+        if a.get("handoff_md"):
+            print(f"report: {a['handoff_md']}")
     return 0 if doc["ok"] else 1
 
 
@@ -813,7 +859,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--reset")
     p.add_argument("--spec", help="spec.md or the directory that contains it")
     p.add_argument("--rtl", help="RTL file, file list or directory")
-    p.add_argument("--source", action="append", default=[], help="extra RTL source")
+    p.add_argument("--source", action="append", default=[], help="extra RTL source (repeatable)")
+    p.add_argument("--allow-blackboxes", action="store_true",
+                   help="continue when the RTL instantiates modules with no RTL (default: stop, exit 4)")
+    p.add_argument("--define", action="append", default=[],
+                   help="preprocessor macro for the RTL, NAME or NAME=VALUE (repeatable), "
+                        "e.g. the macro that selects the synthesizable view")
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-prepare", action="store_true")
     p.add_argument("--legacy-extraction", action="store_true",
@@ -1003,15 +1054,31 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("analyze", help="analyze the spec: formalizability report + SVA catalog")
     p.add_argument("--design", required=True)
     p.add_argument("--scaffold", action="store_true", help="write a skeleton spec_analysis.json")
+    p.add_argument("--refresh-inventory", action="store_true",
+                   help="re-read the spec and RTL into spec_points.md / rtl_modules.json "
+                        "(after changing defines or sources); spec_analysis.json is not touched")
     p.add_argument("--force", action="store_true")
     p.add_argument("--no-build", action="store_true", help="validate and report only; do not build targets")
     p.add_argument("--run", action="store_true",
                    help="pre-review formal run of every target (results shown in the reports; not signoff)")
     p.add_argument("--backend", help="backend for --run (default: tools.json default, q3aformal)")
+    p.add_argument("--target", action="append", default=[],
+                   help="with --run: run only this target id (repeatable); other targets keep their last results")
+    p.add_argument("--property", action="append", default=[],
+                   help="with --run: run only this property id (repeatable) and its activation cover; "
+                        "the other properties keep their last results")
     p.add_argument("--jobs", type=int)
     p.add_argument("--json", action="store_true")
     p.add_argument("--quiet", action="store_true")
     p.set_defaults(func=_cmd_analyze)
+
+    p = sub.add_parser("mutate", help="mutation testing: kill rate of the SVA on bug mutants of each target")
+    p.add_argument("--design", required=True)
+    p.add_argument("--target", action="append", default=[], help="only this target (repeatable)")
+    p.add_argument("--max-mutants", type=int, default=20, help="mutants per target (default 20)")
+    p.add_argument("--timeout", type=int, default=60, help="seconds per property per mutant (default 60)")
+    p.add_argument("--quiet", action="store_true")
+    p.set_defaults(func=_cmd_mutate)
 
     p = sub.add_parser("handoff", help="report ambiguities/gaps for spec, RTL and verification owners")
     p.add_argument("--design", required=True)
@@ -1037,6 +1104,10 @@ def main(argv: list[str] | None = None) -> int:
             eprint(f"decision record: {exc.decision['artifact']}")
         return EXIT_BACKEND_UNAVAILABLE
     except FvError as exc:
+        from fv_bundle import EXIT_RTL_NOT_READABLE, RtlNotReadable
+        if isinstance(exc, RtlNotReadable):
+            eprint(str(exc))
+            return EXIT_RTL_NOT_READABLE
         if str(exc).startswith("BACKEND_UNAVAILABLE"):
             eprint(str(exc))
             eprint("USER DECISION REQUIRED - ask the user to install Q3AFORMAL or choose "
