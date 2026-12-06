@@ -191,6 +191,10 @@ def feature_correctness(bundle: dict[str, Any], requirements: list[dict[str, Any
                                if (p.get("activation") or {}).get("status") == "UNCHECKED")
         bounded = sorted(str(p.get("id")) for p in asserts if p.get("status") == "BMC_PASS")
         exercised = [str(c.get("id")) for c in covers if c.get("status") == "COVERED"]
+        # A scenario cover (explicit, not an auto activation witness) shows the feature's
+        # function happening; activation witnesses only show each check was triggered.
+        scenario = [str(c.get("id")) for c in covers
+                    if c.get("status") == "COVERED" and not c.get("auto")]
         exercised += [str(p.get("id")) for p in asserts
                       if (p.get("activation") or {}).get("status") == "WITNESSED"
                       or ((p.get("activation") or {}).get("status") == "UNCONDITIONAL"
@@ -207,7 +211,7 @@ def feature_correctness(bundle: dict[str, Any], requirements: list[dict[str, Any
         elif not exercised:
             verdict = "NOT_EXERCISED"
             reasons.append("no cover/activation witness shows the feature is ever exercised")
-        elif unformalized or unchecked_act or unclear:
+        elif unformalized or unchecked_act or unclear or not scenario:
             verdict = "PARTIAL"
             if unformalized:
                 reasons.append("requirements not fully formalized: " + ", ".join(unformalized))
@@ -215,6 +219,9 @@ def feature_correctness(bundle: dict[str, Any], requirements: list[dict[str, Any
                 reasons.append("assertions without activation witness: " + ", ".join(unchecked_act))
             if unclear:
                 reasons.append("requirements awaiting clarification: " + ", ".join(unclear))
+            if not scenario:
+                reasons.append("no cover of the feature's main scenario was reached (activation "
+                               "witnesses only show the checks were triggered)")
         elif bounded:
             verdict = "BOUNDED"
             reasons.append("bounded only (not proven): " + ", ".join(bounded))
@@ -231,6 +238,7 @@ def feature_correctness(bundle: dict[str, Any], requirements: list[dict[str, Any
             "assertions": [str(p.get("id")) for p in asserts],
             "covers": [str(c.get("id")) for c in covers],
             "exercised_by": sorted(set(exercised)),
+            "scenario_covers": sorted(set(scenario)),
             "failing": failing,
             "unclear": unclear,
             "unformalized": unformalized,

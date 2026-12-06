@@ -1517,10 +1517,11 @@ def event_cross_check(stage: Stage, etop: dict[str, Any], flops: dict[str, dict[
     st_reset: dict[str, str] = {}
     for line in sched.read_text(encoding="utf-8", errors="replace").splitlines():
         # States of the top module are named through the probe's port wires.
-        m = re.match(r'^state "(?:u_dut\.)?([^"]+)" "([^"]+)"', line)
+        # Registers that drive an output port are named `__state_output.<port>`.
+        m = re.match(r'^state "(?:u_dut\.)?(?:__state_output\.)?([^"]+)" "([^"]+)"', line)
         if m and not m[1].startswith("__q3a"):
             st_clock[m[1]] = m[2]
-        m = re.match(r'^reset "(?:u_dut\.)?([^"]+)" "([^"]+)" (\w+)', line)
+        m = re.match(r'^reset "(?:u_dut\.)?(?:__state_output\.)?([^"]+)" "([^"]+)" (\w+)', line)
         if m:
             st_reset[m[1]] = m[2]
     common = sorted(set(st_clock) & set(clock_of))

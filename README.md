@@ -30,8 +30,17 @@ and approves the SVA before the formal run counts.
   just reset values. Properties sit on **verification targets**: the top level
   or the sub-module whose ports expose the behaviour, so CSR configuration
   fields become free inputs.
+- Checks modules without a clock of their own (decoders, hazard/forwarding
+  units, load/store aligners) inside their clocked parent, on the parent clock
+  that drives the registers around them. Nothing is added to the RTL.
 - Uses **spec models** (auxiliary registers) for state the ports do not show,
   such as the committed PERIOD, a reference FIFO or cycles since the last tick.
+- Writes each check once: properties that mean the same thing, however they are
+  written, are rejected (`PROPERTY_DUPLICATE`), and spec points that state the
+  same behaviour share one property through `covered_by`.
+- Follows established assertion and coverage practice: covers show the
+  scenario happening (not only that a check started), and the validator flags
+  properties that check less than they appear to.
 - Accounts for every ID-defined spec point. Verbatim evidence for those points is
   taken from the spec inventory, so the LLM writes verdicts and SVA, not quotes.
 - Never guesses. Ambiguous, incomplete or conflicting behaviour is reported to
@@ -170,8 +179,15 @@ pick the sub-module where the behaviour is visible, or add a spec model.
   quotes against the cited spec lines, verdict/reason consistency and property
   targets.
 - Refuses a target that instantiates modules with no RTL (black boxes).
+- Rejects duplicate properties on a target (same role, clock, reset handling,
+  timing and logically equivalent conditions) and warns when one is implied by
+  another (`PROPERTY_IMPLIED`).
 - Builds one engine project per target under `formal/targets/<id>/formal/`
-  (requirements, contract, rendered SVA) and validates each contract.
+  (requirements, contract, rendered SVA) and validates each contract. Besides
+  syntax and signals, the validator flags shapes that check less than they
+  appear to: a cover written as an implication (`!a || b`), a cover over inputs
+  only, `rose`/`fell` after a level trigger, a condition that needs reset active
+  in a reset-disabled property, and `and`/`or`/`not` used as boolean operators.
 - Writes `summary`, `formalizability`, `sva_catalog` and `handoff` (`.md` + `.json`)
   in `formal/reports/`.
 
@@ -197,8 +213,8 @@ Never weaken a property to make it pass.
 
 `fv.py mutate --design D [--target ID] [--max-mutants 20] [--timeout 60]` plants
 small bugs in each target's RTL (negated conditions, `==`/`!=`, `+`/`-`,
-constants, stuck registers and outputs) and runs the passing assertions on each
-mutant. `formal/reports/mutation.md` gives the kill rate and every survivor with
+constants, stuck registers and outputs, `&&`/`||`, `<`/`<=` boundaries, a
+compared constant off by one) and runs the passing assertions on each mutant. `formal/reports/mutation.md` gives the kill rate and every survivor with
 its file:line: a behaviour no property checks, or an equivalent mutant. It is a
 quality measure of the SVA, not verification evidence.
 
@@ -232,6 +248,12 @@ depth and models. Main functions usually live in sub-modules configured by CSR
 fields; on a sub-module target those fields are free inputs, so the proof covers
 every configuration. Use the top level for reset values and integration.
 
+A module without its own clock or reset is still a target: omit `clock` and
+`reset`, and `analyze` checks it inside its nearest clocked parent (or the
+ancestor named in `context`), sampled on the parent clock that drives the
+registers feeding or reading it. The generated copy of the parent exports the
+module's ports; the user's RTL is not changed.
+
 A spec model is an auxiliary register defined by `next`, `reset_value` and
 `width`. It encodes the **spec's** rule, never a copy of the RTL. Assertions
 then compare the DUT ports with the model, for example `o_data == m_q0` when
@@ -240,11 +262,16 @@ valid.
 ### Feature coverage and vacuity
 
 - Every conditional assertion gets an automatic activation cover (`ACT-*`).
-  A pass whose trigger is never reached is `VACUOUS_PASS` and blocks.
+  It asks for the trigger early enough for the check to finish inside the
+  bound (1 cycle before it for `next`, `max_delay` for `response`, `cycles` for
+  `stability`): an attempt the bound cuts off can never fail, so it is no
+  evidence. A pass whose trigger is never reached in time is `VACUOUS_PASS` and
+  blocks. Assertions with the same trigger and window share one `ACT-*`.
 - A Mandatory feature is `DEMONSTRATED` only when its clear requirements are
-  asserted, its assertions are activated and a witness cover shows it happening.
-  A feature that is not demonstrated blocks signoff unless a human-approved
-  exception exists.
+  asserted, its assertions are activated and an explicit cover of its main
+  scenario is reached. Activation covers alone leave it `PARTIAL` (a warning).
+  A feature that is `FAILING`, `NOT_CHECKED`, `NOT_EXERCISED` or blocked by a
+  question blocks signoff unless a human-approved exception exists.
 - Contract gaps are reported: `FEATURE_NOT_CHECKED`, `FEATURE_NO_COVER`,
   `CLEAR_REQUIREMENT_EXCLUDED`, `DOMAIN_NOT_CHECKED`, `CDC_CROSSING_UNCHECKED`.
 
@@ -377,6 +404,8 @@ skills/formal-sva/
     fv_handoff.py                       ambiguity/gap routing to spec, RTL and verification owners
     fv_pipeline.py                      ordered pipeline and approval gates
     fv_contract.py / fv_render.py       contract validation, SVA/harness rendering
+    fv_context.py                       clockless modules checked inside their clocked parent
+    fv_equiv.py                         meaning-level property comparison (duplicates, shared covers)
     fv_run.py                           backend execution and result aggregation
     fv_q3aformal.py                     Q3AFORMAL adapter (default)
     fv_sby.py / fv_yosys.py             SymbiYosys and Yosys adapters
@@ -468,6 +497,7 @@ but it is not the default. See [docs/legacy.md](docs/legacy.md).
 - **Run time**: each property gets the full `formal.timeout_s` budget when the
   solver does not finish; large targets can take hours on Q3AFORMAL.
 - **Validation status** on 21 real IPs: [reviews/formal-sva-validation-2026-11-29.md](reviews/formal-sva-validation-2026-11-29.md).
-- **Unbounded liveness** cannot be formalized in the portable subset.
+- **Unbounded liveness** ("eventually") cannot be formalized in the portable
+  subset; a bounded `response` is used only when the spec gives the deadline.
 - **Commercial backends**: live qualification needs a licensed environment and is
   reported separately from mocked tests.

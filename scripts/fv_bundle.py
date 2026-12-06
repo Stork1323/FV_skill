@@ -558,7 +558,7 @@ def _init_design(project: Path, manifest_path: Path, top: str | None, clock: str
 
     provisional = {
         "schema_version": "1.0",
-        "name": project.name,
+        "name": top,  # the design, not the (often generic) project directory
         "top": top,
         "spec": {
             "structured": structured,

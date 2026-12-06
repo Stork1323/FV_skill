@@ -742,12 +742,12 @@ def _cmd_analyze(args: argparse.Namespace) -> int:
                 print(f"WARN  {n} normative statement(s) are not cited by any item "
                       "(listed in the formalizability report)")
         for t in doc["targets"]:
-            state = "ERROR" if t.get("errors") else "ok"
+            state = ("ERROR" + (" (not run)" if args.run else "")) if t.get("errors") else "ok"
             run = t.get("run") or {}
             extra = (f"  run={run.get('overall')} {run.get('statuses')}" if run else "")
             print(f"target {t['id']:<16} {t.get('module', ''):<32} {t.get('properties', 0):>3} properties  {state}{extra}")
             for e in t.get("errors") or []:
-                print(f"  {e}")
+                print(f"  ERROR {e}")
         a = doc["artifacts"]
         if a.get("summary_md"):
             print(f"report: {a['summary_md']}  (start here)")

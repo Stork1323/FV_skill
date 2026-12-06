@@ -42,7 +42,7 @@ PROPERTY_OWNERS = {"dut", "environment", "verification"}
 DELAY_SOURCES = {"spec", "interface", "project", "engineering_decision"}
 
 DESIGN_KEYS = {"name", "top", "clock", "reset", "clocks", "resets", "parameters", "notes"}
-CLOCK_KEYS = {"name", "signal", "edge", "domain", "source", "divide_by"}
+CLOCK_KEYS = {"name", "signal", "edge", "domain", "source", "divide_by", "related_to"}
 RESET_KEYS = {"name", "signal", "active", "kind", "cycles", "domain", "clock", "release_after"}
 REQUIREMENT_KEYS = {"id", "feature", "disposition", "reason", "limitations",
                     "evidence", "properties", "owner", "obligations", "notes"}
@@ -454,6 +454,21 @@ def _check_selectors(expr: str, interface: dict[str, Any], result: Validation,
         arg_type(name + m.group(2), interface, result, where)
 
 
+# SystemVerilog operators spelled as keywords that the backends do not share.
+NON_PORTABLE_OPERATORS = {
+    "inside": "write the set as equalities, `(x == 2'd0) || (x == 2'd1)`, and a range "
+              "`[lo:hi]` as `(x >= lo) && (x <= hi)`",
+    "dist": "`dist` is a constraint distribution, not a check; constrain the input with an "
+            "assumption over the allowed values instead",
+    "matches": "compare the fields with `==` instead",
+    # In SVA these are property/sequence operators, and in Verilog gate primitives; they are
+    # not boolean operators, so `!(a and b)` or a monitor `assign` built from them is invalid.
+    "and": "write the boolean and as `&&`",
+    "or": "write the boolean or as `||`",
+    "not": "write the boolean negation as `!`",
+}
+
+
 def validate_expr(expr: str, interface: dict[str, Any], result: Validation,
                   where: str, allow_history: bool = True) -> None:
     expr = (expr or "").strip()
@@ -482,6 +497,7 @@ def validate_expr(expr: str, interface: dict[str, Any], result: Validation,
         "disable", "posedge", "negedge", "wait", "generate", "endgenerate", "logic", "wire",
         "reg", "input", "output", "assign",
     }
+    reported: set[str] = set()
     for kind, val in tokenize(expr):
         if kind == "other":
             result.error("EXPR_TOKEN", where,
@@ -494,18 +510,29 @@ def validate_expr(expr: str, interface: dict[str, Any], result: Validation,
         if kind in ("id", "escaped"):
             if val in FUNCS:
                 continue
-            if val in ("and", "or", "not"):
+            if val in ports or val in params or val in reported:
                 continue
-            if val in ports or val in params:
+            reported.add(val)
+            if val in NON_PORTABLE_OPERATORS:
+                result.error("EXPR_OPERATOR", where,
+                             f"operator {val!r} is outside the portable expression subset (Yosys "
+                             "cannot parse it and the q3aformal P0 profiles reject it); "
+                             + NON_PORTABLE_OPERATORS[val])
                 continue
             if val.lower() in sva_keywords:
                 result.error("EXPR_SVA_KEYWORD", where,
                              f"SVA/HDL keyword {val!r} is not allowed in contract expressions; "
                              "use the portable expression subset and property kind/role fields")
                 continue
-            result.warn("EXPR_INTERNAL_SIGNAL", where,
-                         f"{val!r} is not a top-level port/parameter; treating as internal design state. "
-                         "Ensure it is observable/formalizable in the selected formal flow.")
+            # The generated monitors see only the target's ports, so no backend can observe
+            # an internal net: q3aformal rejects the name, and Yosys would silently create
+            # an undriven implicit net (vacuous or wrong results). Refuse it here.
+            result.error("EXPR_INTERNAL_SIGNAL", where,
+                         f"{val!r} is not a port or parameter of the target; the checks see only "
+                         "the target's ports. Model the state from ports (a spec model), choose "
+                         "a target whose ports expose it (a combinational sub-module can be a "
+                         "target: omit its clock/reset and it is checked inside its clocked parent), "
+                         "or classify the spec point not_observable")
     calls = find_calls(expr)
     for name, arg, _s, _e in calls:
         if name not in FUNCS:
@@ -549,6 +576,125 @@ def _spec_sva_waivers(root: Path) -> dict[str, dict[str, Any]]:
             if isinstance(value, dict) and len(str(value.get("reason") or "").strip()) >= 20:
                 out[str(key)] = value
     return out
+
+
+def _check_reset_history(prop: dict[str, Any], design: dict[str, Any], r: Validation,
+                         where: str) -> None:
+    """History of a reset in a check that is disabled during reset.
+
+    The check and its history are sampled only while reset is inactive, so a
+    history call on the reset always returns the inactive value: asking for the
+    active value (`!prev(rst_n)`, `rose`, `fell`) can never hold (the check ends
+    VACUOUS_PASS); asking for the inactive one is constant true.
+    """
+    active = {str(x.get("signal")): str(x.get("active") or "low")
+              for x in [design.get("reset") or {}] + list(design.get("resets") or [])
+              if isinstance(x, dict) and x.get("signal")}
+    for k in ("when", "trigger", "expr", "response"):
+        text = str(prop.get(k) or "")
+        never, const = set(), set()
+        for name, arg, start, _end in find_calls(text):
+            sig = arg.strip()
+            if name not in HISTORY_FUNCS or sig not in active:
+                continue
+            call = f"{name}({sig})"
+            if name in ("rose", "fell"):
+                never.add(call)
+            elif name == "stable":
+                const.add(call)
+            else:
+                negated = text[:start].rstrip().endswith(("!", "~"))
+                asks_active = negated if active[sig] == "low" else not negated
+                (never if asks_active else const).add(("!" if negated else "") + call)
+        if never:
+            r.error("PROP_RESET_HISTORY", f"{where}.{k}",
+                    ", ".join(sorted(never)) + " can never hold: the check and its history are "
+                    "sampled only outside reset, so they never see the reset active (the check "
+                    "would end VACUOUS_PASS). For the cycle reset is released use kind `always` "
+                    "with this condition in `when` and `disable_reset: false` (history then "
+                    "samples reset cycles too; `next` would check one cycle later); for values "
+                    "during reset use kind `reset_value`")
+        if const:
+            r.warn("PROP_RESET_HISTORY_CONST", f"{where}.{k}",
+                   ", ".join(sorted(const)) + " is always true here (the check runs only outside "
+                   "reset); drop it, or set `disable_reset: false` if reset cycles must count")
+
+
+def _reset_active(prop: dict[str, Any], design: dict[str, Any]) -> str | None:
+    """The reset-active condition a property is disabled by (its own reset or the design's)."""
+    resets = [design.get("reset") or {}] + list(design.get("resets") or [])
+    want = str(prop.get("reset") or (design.get("reset") or {}).get("signal") or "")
+    for x in resets:      # a property names a reset by `name` or by its signal
+        if isinstance(x, dict) and want and want in (str(x.get("name") or ""),
+                                                     str(x.get("signal") or "")):
+            sig = str(x.get("signal") or "")
+            if not sig:
+                return None
+            return sig if str(x.get("active") or "low") == "high" else f"!{sig}"
+    return None
+
+
+def _check_shape(prop: dict[str, Any], design: dict[str, Any], ports: dict[str, Any],
+                 env_pure: set[str], r: Validation, where: str) -> None:
+    """Property shapes that are legal but check less than they appear to.
+
+    - a cover written as an implication is reached whenever its antecedent is false;
+    - a cover over inputs only shows the environment can drive a stimulus, not that the
+      design reacts to it;
+    - an edge in the consequent of a level trigger needs a new edge per attempt;
+    - a condition that requires reset active is never evaluated under `disable iff`.
+    """
+    from fv_equiv import condition, implication_shaped
+
+    kind, role = str(prop.get("kind") or ""), str(prop.get("role") or "")
+    when = str(prop.get("when") or "")
+    if role == "cover":
+        if implication_shaped(when, prop.get("expr")):
+            r.warn("COVER_IMPLICATION_SHAPE", where,
+                   "the cover is written as an implication (`!a || b` or `a ? b : 1'b1`), so it "
+                   "is reached by any trace where `a` is false and shows nothing about `b`; "
+                   "cover the scenario itself, the conjunction `a && b`")
+        idents = [i for i in expr_identifiers(when + " " + str(prop.get("expr") or "")) if i in ports]
+        drives = [i for i in idents if (ports[i].get("direction") == "input")
+                  or (ports[i].get("direction") == "model" and i in env_pure)]
+        if idents and len(drives) == len(idents):
+            r.warn("COVER_INPUT_ONLY", where,
+                   "the cover reads only inputs (" + ", ".join(sorted(set(idents))) + "): it "
+                   "shows the assumptions allow the stimulus, not that the design handles it. "
+                   "Keep it if that is the purpose, and cover the design's reaction (an output or "
+                   "a spec model) in a cover of its own")
+    if role == "assert" and kind in ("next", "response"):
+        consequent = str(prop.get("expr") if kind == "next" else prop.get("response") or "")
+        edges = sorted({f"{n}({a.strip()})" for n, a, _s, _e in find_calls(consequent)
+                        if n in ("rose", "fell")})
+        level = not any(n in HISTORY_FUNCS for k in ("trigger", "when")
+                        for n, _a, _s, _e in find_calls(str(prop.get(k) or "")))
+        if edges and level:
+            r.warn("EDGE_AFTER_LEVEL_TRIGGER", where,
+                   ", ".join(edges) + " after a level trigger: a trigger that holds for two "
+                   "cycles starts a second attempt that needs a second edge, so the check fails "
+                   "while the signal simply stays at its new value. Trigger on the event "
+                   "(`rose(...)` of the trigger, or `!prev(...)`), or check the level in the "
+                   "consequent")
+    disabled = kind != "reset_value" and role in ("assert", "cover") \
+        and prop.get("disable_reset") is not False
+    active = _reset_active(prop, design) if disabled else None
+    parts = [when] + [str(prop.get(k) or "") for k in
+                      (("expr",) if role == "cover" else ("trigger",))]
+    if active and any(x.strip() for x in parts):
+        try:
+            c = condition(*parts, ports=ports)
+            # (an unsatisfiable condition implies everything; that is not this mistake)
+            needs_reset = c.implies(condition(active, ports=ports)) \
+                and not c.implies(condition(f"!({active})", ports=ports))
+        except Exception:  # a comparison failure must not hide the other results
+            needs_reset = False
+        if needs_reset:
+            r.error("PROP_RESET_DISABLED", where,
+                    f"the condition requires reset active ({active}), but the property is "
+                    "disabled while reset is active, so it is never evaluated (VACUOUS_PASS or "
+                    "an unreachable cover). Values during reset: kind `reset_value`; the cycle "
+                    "reset is released: `disable_reset: false`")
 
 
 def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
@@ -1034,6 +1180,9 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                         f"depth {prop['depth']} must be >= reset_cycles + 2 ({reset_cycles + 2})")
         if prop.get("disable_reset") is not None and not isinstance(prop["disable_reset"], bool):
             r.error("PROP_FIELD", where, "disable_reset must be a boolean")
+        if kind != "reset_value" and prop.get("role") != "assume" and prop.get("disable_reset") is not False:
+            # (assumptions sample their history during reset too)
+            _check_reset_history(prop, design, r, where)
         if prop.get("when"):
             validate_expr(str(prop["when"]), interface, r, f"{where}.when",
                           allow_history=(kind != "reset_value"))
@@ -1062,14 +1211,23 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                             f"signal {ident!r}; an environment assumption must constrain "
                             "inputs, not assume a DUT guarantee. A DUT handshake signal may "
                             "appear in `when` as a guard, but not in `expr`.")
+            # Only ports: functions (prev, rose, ...), parameters and models are not DUT signals.
             guard_outputs = [x for x in expr_identifiers(str(prop.get("when") or ""))
-                             if (ports.get(x) or {}).get("direction") != "input"]
+                             if x in ports and (ports.get(x) or {}).get("direction") != "input"]
             if guard_outputs:
+                checked = {i for q in props if isinstance(q, dict) and q.get("role") == "assert"
+                           for k in ("expr", "response", "signal")
+                           for i in expr_identifiers(str(q.get(k) or ""))}
+                unchecked = sorted(set(guard_outputs) - checked)
                 r.warn("ASSUME_OUTPUT_GUARD", where,
                        "assumption guard references DUT signal(s) "
                        + ", ".join(sorted(set(guard_outputs)))
                        + "; this is allowed only when the signal is a handshake "
-                       "qualifier, not when it restates the DUT obligation")
+                       "qualifier, not when it restates the DUT obligation"
+                       + ("" if not unchecked else
+                          ". No assertion checks " + ", ".join(unchecked) + ": the environment "
+                          "rule then rests on design behaviour nothing verifies; assert what the "
+                          "assumption relies on (assume-guarantee)"))
             for other in props:
                 if other is prop or other.get("role") != "assert":
                     continue
@@ -1079,6 +1237,7 @@ def validate_contract(manifest: dict[str, Any], contract: dict[str, Any],
                     r.error("ASSUME_ASSERT_SAME", where,
                             f"assumption {pid} is identical to assertion {other.get('id')}; "
                             "this converts a DUT guarantee into an environment rule")
+        _check_shape(prop, design, ports, env_pure, r, where)
         if kind == "response":
             delay_source = str(prop.get("delay_source") or "")
             if not delay_source:
@@ -1527,14 +1686,14 @@ def _validate_models(contract: dict[str, Any], interface: dict[str, Any],
         where = f"model {m.get('name')}.next"
         sub = Validation()
         validate_expr(str(m["next"]), xiface, sub, where)
-        r.errors.extend(sub.errors)
-        for w in sub.warnings:
-            if w.code == "EXPR_INTERNAL_SIGNAL":
-                r.error("MODEL_SIGNAL", w.where,
-                        w.message.split(";")[0] + "; a model may only read ports, parameters "
+        for e in sub.errors:
+            if e.code == "EXPR_INTERNAL_SIGNAL":
+                r.error("MODEL_SIGNAL", e.where,
+                        e.message.split(";")[0] + "; a model may only read ports, parameters "
                         "and other models")
             else:
-                r.warnings.append(w)
+                r.errors.append(e)
+        r.warnings.extend(sub.warnings)
     return pseudo
 
 

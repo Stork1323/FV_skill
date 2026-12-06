@@ -9,7 +9,8 @@ performs it automatically, and `fv.py pipeline` never skips it.
    `FAILING`, `BLOCKED_BY_QUESTION`, `NOT_CHECKED` or `NOT_EXERCISED`, and a
    warning otherwise.
 3. A cover that is not reached is a warning: either the scenario is illegal or
-   the depth/stimulus is insufficient.
+   the depth/stimulus is insufficient. A feature whose scenario covers are all
+   unreached stays `PARTIAL`, even when every assertion is proven and activated.
 4. An assertion whose trigger or guard has no witness is a warning
    (`TRIGGER_UNCOVERED`/`GUARD_UNCOVERED`), and blocks signoff as
    `activation: UNCHECKED`.

@@ -43,7 +43,7 @@ from fv_render import (
     reset_entries,
     reset_plan_mode,
 )
-from fv_yosys import harness_files
+from fv_yosys import generated_files, harness_files, read_commands
 
 
 def available() -> bool:
@@ -170,12 +170,13 @@ def _driver_lines(design: dict[str, Any], prop: dict[str, Any], induction: bool,
 
 
 def _wrapper(harness: dict[str, Any], prop: dict[str, Any], top_module: str,
-             induction: bool, cover: bool) -> str:
+             induction: bool, cover: bool, multiclock: bool | None = None) -> str:
     design = harness.get("design") or {}
     interface = harness.get("interface") or {}
     plan = _reset_plan(harness)
-    driver, extra_inputs, driven = _driver_lines(design, prop, induction, plan,
-                                                 is_multiclock(design))
+    driver, extra_inputs, driven = _driver_lines(
+        design, prop, induction, plan,
+        is_multiclock(design) if multiclock is None else multiclock)
     oracle = list(prop.get("oracle_inputs") or [])
     ports = list(interface.get("ports") or [])
     input_ports = [p for p in ports
@@ -210,6 +211,8 @@ def _wrapper(harness: dict[str, Any], prop: dict[str, Any], top_module: str,
         lines.append("  logic fv_cover;")
     lines.append(f"  (* keep *) {monitor} u_mon (" + ", ".join(mconns) + ");")
     if cover:
+        # Covers stay combinational, also under multiclock: a clocked cover would need
+        # one more edge of its own clock (two global steps) to observe the same state.
         lines.append("  always @* begin")
         lines.append("    cover(fv_cover);")
         lines.append("  end")
@@ -226,23 +229,17 @@ def _param_override(design: dict[str, Any]) -> str:
     return f" #({pairs})"
 
 
-def _read_command(harness: dict[str, Any], files: list[Path]) -> str:
-    hfiles = harness.get("files") or {}
-    parts = ["read_verilog -formal -sv"]
-    for inc in hfiles.get("include_dirs") or []:
-        parts.append(f"-I{_qpath(inc)}")
-    for define in hfiles.get("defines") or []:
-        parts.append(f"-D{define}")
-    for path in files:
-        if not path.is_file():
-            raise FvError(f"harness source not found: {path}")
-        parts.append(_qpath(path))
-    return " ".join(parts)
+def _read_command(harness: dict[str, Any], files: list[Path], multiclock: bool = False,
+                  generated: list[Path] | None = None) -> str:
+    # Monitors clock their checks on the property edge (fv_render._check_block).
+    return read_commands(harness, files, generated or [],
+                         ["-DFV_MULTICLOCK"] if multiclock else [])
 
 
 def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
               depth: int, files: list[Path], cfg: dict[str, Any],
-              top: str | None = None, multiclock: bool = False) -> str:
+              top: str | None = None, multiclock: bool = False,
+              generated: list[Path] | None = None) -> str:
     formal = harness.get("formal") or {}
     engine = str(cfg.get("engine") or formal.get("sby_engine") or "smtbmc")
     options = [
@@ -259,7 +256,7 @@ def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
         engine,
         "",
         "[script]",
-        _read_command(harness, files),
+        _read_command(harness, files, multiclock, generated),
         f"prep -top {top or prop['top']} -flatten",
     ]
     # With multiclock on, sby models clocks and async resets with clk2fflogic;
@@ -272,6 +269,14 @@ def _sby_text(harness: dict[str, Any], prop: dict[str, Any], mode: str,
         "",
     ]
     return "\n".join(lines)
+
+
+def _completed_steps(output: str) -> int:
+    """Steps smtbmc finished before it was stopped (0 when the log shows none)."""
+    steps = [int(m.group(1)) for m in
+             re.finditer(r"Checking (?:assertions|assumptions|cover reachability|cover)[^\n]*?in step (\d+)",
+                         output)]
+    return max(steps) if steps else 0
 
 
 def _parse(output: str, mode: str) -> dict[str, Any]:
@@ -372,6 +377,28 @@ def clear_property_outputs(build: Path, logs: Path, file_san: str) -> None:
             pass
 
 
+_SBY_PREFIX_RE = re.compile(r"^SBY\s+[0-9:]+\s+\[[^\]]*\]\s+(?:\w+:\s+)?")
+# Yosys frontend errors with a known cause, and what to do about them.
+_YOSYS_HINTS = (
+    ("TOK_IMPORT", "the Yosys built-in frontend does not support package imports "
+                   "(`import pkg::*;`); read the RTL with a SystemVerilog frontend "
+                   "(yosys-slang `read_slang`, or sv2v first) or use the q3aformal backend"),
+)
+
+
+def _first_error(output: str) -> str:
+    """The first Yosys/SBY error line of a failed run (not SBY's closing summary)."""
+    for raw in output.splitlines():
+        line = _SBY_PREFIX_RE.sub("", raw.strip())
+        if "ERROR:" not in line or line.startswith("task failed") or "DONE (" in line:
+            continue
+        for key, hint in _YOSYS_HINTS:
+            if key in line:
+                return f"{line} ({hint})"
+        return line
+    return ""
+
+
 def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, Any],
                  depth: int | None = None, timeout_s: int | None = None,
                  induction: bool | None = None, quiet: bool = False) -> dict[str, Any]:
@@ -425,12 +452,13 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
     def run_phase(phase: str, ind: bool) -> dict[str, Any]:
         phase_top = f"{prop['top']}_{phase}"
         wrapper = build / f"{phase}_top.sv"
-        write_text(wrapper, _wrapper(harness, prop, phase_top, ind, cover))
+        write_text(wrapper, _wrapper(harness, prop, phase_top, ind, cover, multiclock))
         files = harness_files(harness, prop) + [wrapper]
         sby_mode = "cover" if cover else ("prove" if ind else "bmc")
         sby_file = build / f"{phase}.sby"
         write_text(sby_file, _sby_text(harness, prop, sby_mode, actual_depth, files, cfg,
-                                       top=phase_top, multiclock=multiclock))
+                                       top=phase_top, multiclock=multiclock,
+                                       generated=generated_files(harness, prop) + [wrapper]))
         if not quiet:
             eprint(f"[{pid}] sby {phase} mode={sby_mode} depth={actual_depth}")
         res = run_cmd(["sby", "-f", str(sby_file)], cwd=build, timeout_s=actual_timeout)
@@ -454,6 +482,13 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
         }
 
     bmc = run_phase("bmc", False)
+    if not multiclock and "also used with opposite polarity" in (bmc.get("output") or ""):
+        # The target's RTL clocks flops on both edges of a declared clock: model the
+        # clock as a free input (multiclock on, clk2fflogic) instead of failing in prep.
+        multiclock = True
+        if not quiet:
+            eprint(f"[{pid}] RTL uses both edges of a clock: re-running with multiclock on")
+        bmc = run_phase("bmc", False)
     result: dict[str, Any] = {
         "id": pid,
         "kind": prop.get("kind"),
@@ -479,12 +514,16 @@ def run_property(harness: dict[str, Any], prop: dict[str, Any], cfg: dict[str, A
     }
     if bmc.get("timed_out") or bmc["result"] == "timeout":
         result["status"] = "TIMEOUT"
-        result["error"] = f"BMC timed out after {actual_timeout}s"
+        # Report the bound actually checked, not the one requested: smtbmc logs
+        # "Checking ... in step N" before step N, so steps 0..N-1 were completed.
+        result["effective_depth"] = _completed_steps(bmc.get("output") or "")
+        result["error"] = (f"BMC timed out after {actual_timeout}s "
+                           f"(completed {result['effective_depth']} of {actual_depth} steps)")
         result["counterexample"] = _counterexample(bmc.get("output") or "", build)
         return result
     if bmc["result"] == "error":
         result["status"] = "ERROR"
-        result["error"] = bmc.get("line") or "sby reported an error"
+        result["error"] = _first_error(bmc.get("output") or "") or bmc.get("line") or "sby reported an error"
         return result
     if bmc["result"] == "unknown":
         result["status"] = "ERROR"

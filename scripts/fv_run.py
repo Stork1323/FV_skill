@@ -10,8 +10,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import threading
 import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -60,6 +62,20 @@ STATUS_REASONS = {
 
 def _now() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+def _build_label(name: Any, version: str) -> str:
+    """'q3aformal 30c83ebb' from a backend name and its --version text."""
+    tag = ""
+    try:
+        info = json.loads(version) if version.strip().startswith("{") else None
+    except ValueError:
+        info = None
+    if isinstance(info, dict):
+        tag = str(info.get("source_commit") or info.get("build_id") or info.get("version") or "")[:8]
+    elif version:
+        tag = f"({version[:40]})"
+    return f"{name or 'another backend'} {tag}".strip()
 
 
 def _md_escape(text: Any) -> str:
@@ -188,6 +204,12 @@ def triage(prop: dict[str, Any]) -> str:
                 "checked PDR certificate). It holds only under the recorded assumptions, "
                 "reset model and configuration.")
     if status == "COVERED":
+        frames = int(prop.get("witness_frames") or 0)
+        depth = int(prop.get("depth") or 0)
+        if frames and depth and frames > depth + int(prop.get("reset_cycles") or 0):
+            return (f"A witness was found, {frames} samples long: longer than the target depth "
+                    f"{depth} (the q3aformal cover search after reset is wider than the depth). "
+                    "A depth-bounded backend will not reproduce it unless the depth is raised.")
         return "A witness was found within the depth."
     if status == "ASSUMED":
         return ("The assumption is satisfiable and active in at least one reachable "
@@ -484,11 +506,19 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
     if unresolved_reqs:
         blocking.append("mandatory/unresolved requirement obligations: " + ", ".join(sorted(unresolved_reqs)))
 
+    # A check the tool could not run (ERROR) says nothing about satisfiability or
+    # vacuity; report it as "not run" instead of as an unsatisfiable assumption or a
+    # possible vacuous pass (the ERROR itself already blocks through the run status).
+    not_run = {str(p.get("id")) for p in props if p.get("status") == "ERROR"}
     bad_assumes = [str(p.get("id")) for p in props
-                   if p.get("role") == "assume" and p.get("status") != "ASSUMED"]
+                   if p.get("role") == "assume" and p.get("status") != "ASSUMED"
+                   and str(p.get("id")) not in not_run]
     bad_assumes = [pid for pid in bad_assumes if pid not in excepted and f"prop:{pid}" not in excepted]
     if bad_assumes:
         blocking.append("assumptions not satisfiable/checked: " + ", ".join(sorted(bad_assumes)))
+    if not_run:
+        blocking.append(f"{len(not_run)} check(s) not run (tool ERROR): "
+                        + ", ".join(sorted(not_run)[:12]) + (" ..." if len(not_run) > 12 else ""))
 
     if review.get("overall") == "ACTION_REQUIRED":
         if allow_review_errors:
@@ -522,6 +552,7 @@ def compute_signoff(results: dict[str, Any], manifest: dict[str, Any] | None = N
         if bad_domains:
             blocking.append("clock domains not verified: " + ", ".join(bad_domains))
     unchecked_act = [str(p.get("id")) for p in props if p.get("role") == "assert"
+                     and str(p.get("id")) not in not_run
                      and (p.get("activation") or {}).get("status") == "UNCHECKED"
                      and str(p.get("id")) not in excepted and f"prop:{p.get('id')}" not in excepted]
     if unchecked_act:
@@ -876,6 +907,25 @@ class _SkipPlan(Exception):
     pass
 
 
+# Tool slots shared by the targets `analyze --run` runs at the same time. Each target
+# may use every free slot, so a long target is not left with a fixed share of the
+# workers once the short ones have finished.
+_SHARED_SLOTS: threading.BoundedSemaphore | None = None
+
+
+def set_shared_slots(n: int | None) -> None:
+    global _SHARED_SLOTS
+    _SHARED_SLOTS = threading.BoundedSemaphore(n) if n else None
+
+
+def _run_in_slot(*args: Any, **kwargs: Any) -> dict[str, Any]:
+    slots = _SHARED_SLOTS
+    if slots is None:
+        return run_property(*args, **kwargs)
+    with slots:
+        return run_property(*args, **kwargs)
+
+
 def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
             depth: int | None = None, timeout_s: int | None = None,
             jobs: int | None = None, induction: bool | None = None,
@@ -911,9 +961,12 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         missing = wanted - {str(p.get("id")) for p in props}
         if missing:
             raise FvError("unknown property id(s): " + ", ".join(sorted(missing)))
-        # The activation covers of a selected assertion run with it (not for mutation runs).
+        # The activation covers of a selected assertion run with it (not for mutation runs):
+        # its own ACT-* cover, or the cover it shares with another property (activated_by).
         if with_activation:
             wanted |= {str(p.get("id")) for p in props if str(p.get("activates") or "") in wanted}
+            wanted |= {str(p.get("activated_by")) for p in props
+                       if str(p.get("id")) in wanted and p.get("activated_by")}
         props = [p for p in props if str(p.get("id")) in wanted]
     if not props:
         raise FvError("no properties selected")
@@ -937,6 +990,11 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
     formal = harness.get("formal") or {}
     workers = int(jobs or formal.get("jobs") or 1)
     workers = max(1, min(workers, len(props)))
+    # Runs started at the same time share the host: this target's workers, or all of
+    # them when `analyze --run` runs several targets at once (FV_CONCURRENT_JOBS).
+    concurrent = max(workers, int(os.environ.get("FV_CONCURRENT_JOBS") or 0))
+    if concurrent > 1:
+        backend_cfg = dict(backend_cfg, parallel_jobs=concurrent)
     if not quiet:
         eprint(f"running {len(props)} propert{'y' if len(props) == 1 else 'ies'} "
                f"with {workers} worker(s) on backend {backend}")
@@ -944,14 +1002,14 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
     results_by_id: dict[str, dict[str, Any]] = {}
     if workers == 1:
         for prop in props:
-            results_by_id[str(prop["id"])] = run_property(
+            results_by_id[str(prop["id"])] = _run_in_slot(
                 harness, prop, backend_cfg, depth, timeout_s, induction, quiet=quiet)
             if progress:
                 progress(results_by_id[str(prop["id"])])
     else:
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futures = {
-                pool.submit(run_property, harness, prop, backend_cfg, depth,
+                pool.submit(_run_in_slot, harness, prop, backend_cfg, depth,
                             timeout_s, induction, quiet): prop
                 for prop in props
             }
@@ -992,14 +1050,25 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
         json.dumps([{k: p.get(k) for k in sorted(p.keys())} for p in assumption_set],
                    sort_keys=True, default=str).encode("utf-8")
     ).hexdigest()
+    # The contract apart from its properties, provenance and requirement dispositions
+    # (design, clocks, resets, scope, models): a property's result depends on it as well
+    # as on its own text.
+    context_sha = hashlib.sha256(
+        json.dumps({k: v for k, v in contract.items()
+                    if k not in ("properties", "provenance", "requirements")},
+                   sort_keys=True, default=str).encode("utf-8")
+    ).hexdigest()
+
+    def _prop_sha(p: dict[str, Any]) -> str:
+        return hashlib.sha256(
+            json.dumps({k: p.get(k) for k in sorted(p.keys())}, sort_keys=True, default=str).encode("utf-8")
+        ).hexdigest()
 
     ordered: list[dict[str, Any]] = []
     for prop in props:
         run = results_by_id[str(prop["id"])]
         cprop = contract_props.get(str(prop.get("id"))) or {}
-        prop_hash = hashlib.sha256(
-            json.dumps({k: prop.get(k) for k in sorted(prop.keys())}, sort_keys=True, default=str).encode("utf-8")
-        ).hexdigest()
+        prop_hash = _prop_sha(prop)
         # Auto activation covers are not in the contract: their semantics come
         # from the rendered harness entry, so regression compares them stably.
         sem_src = cprop or (prop if prop.get("auto") else {})
@@ -1071,6 +1140,7 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
                 "harness_sha256": sha256_file(Path(harness["_path"])) if harness.get("_path") else "",
                 "property_sha256": prop_hash,
                 "assumption_set_sha256": assumption_set_sha,
+                "context_sha256": context_sha,
             },
         }
         # Reject conflicting/incomplete backend markers: a pass with counterexample
@@ -1088,13 +1158,53 @@ def run_all(manifest: dict[str, Any], contract_path: Path | None = None,
                 prev = read_json(rpath)
             except FvError:
                 prev = {}
-            if (prev.get("contract") or {}).get("sha256") == (harness.get("contract") or {}).get("sha256"):
-                have = {str(p.get("id")) for p in ordered}
-                order = {str(p.get("id")): i for i, p in enumerate(all_props)}
-                for old in prev.get("properties") or []:
-                    if str(old.get("id")) not in have and str(old.get("id")) in order:
-                        ordered.append({**old, "run_id": run_fingerprint, "carried_over": True})
-                ordered.sort(key=lambda p: order.get(str(p.get("id")), 1 << 30))
+            same_contract = ((prev.get("contract") or {}).get("sha256")
+                             == (harness.get("contract") or {}).get("sha256"))
+            # Results of another backend, or of another build of it (a tool upgrade), are
+            # never mixed into this run: the results file names one backend build.
+            prev_backend = prev.get("backend") if isinstance(prev.get("backend"), dict) else {}
+            prev_version = str(prev_backend.get("version") or "")
+            cur_version = str(backend_info.get("version") or "")
+            same_build = not (prev_version and cur_version and prev_version != cur_version)
+            have = {str(p.get("id")) for p in ordered}
+            order = {str(p.get("id")): i for i, p in enumerate(all_props)}
+            cur = {str(p.get("id")): p for p in all_props}
+
+            def unchanged(old: dict[str, Any]) -> bool:
+                # After a property fix the contract hash changes, but the other results
+                # still hold if their own property, the assumptions, the contract context
+                # and the backend are the same as when they were produced.
+                ah = old.get("artifact_hashes") or {}
+                pid = str(old.get("id"))
+                return (bool(ah.get("context_sha256"))
+                        and ah.get("context_sha256") == context_sha
+                        and ah.get("assumption_set_sha256") == assumption_set_sha
+                        and ah.get("property_sha256") == _prop_sha(cur[pid])
+                        and (old.get("config") or {}).get("backend") == backend_info.get("name"))
+
+            dropped = 0
+            other_tool = 0
+            for old in prev.get("properties") or []:
+                pid = str(old.get("id"))
+                if pid in have or pid not in order:
+                    continue
+                if not same_build or (old.get("config") or {}).get("backend") not in (
+                        None, backend_info.get("name")):
+                    other_tool += 1
+                elif same_contract or unchanged(old):
+                    ordered.append({**old, "run_id": run_fingerprint, "carried_over": True})
+                else:
+                    dropped += 1
+            ordered.sort(key=lambda p: order.get(str(p.get("id")), 1 << 30))
+            if other_tool:
+                eprint(f"WARNING: {other_tool} previous result(s) of this target were dropped: they "
+                       f"came from {_build_label(prev_backend.get('name'), prev_version)}, this run "
+                       f"uses {_build_label(backend_info.get('name'), cur_version)} (re-run the "
+                       "target without --property to get them back)")
+            if dropped:
+                eprint(f"WARNING: {dropped} previous result(s) of this target were dropped: their "
+                       "property, the assumptions, the contract's models/clocks/resets or the "
+                       "backend changed since they were produced (re-run them to get them back)")
     # Non-vacuity: link every assertion to its activation witness and downgrade
     # a pass whose trigger was never reached to VACUOUS_PASS.
     from fv_coverage import apply_activation, feature_correctness
@@ -1379,8 +1489,17 @@ def prune_work_dirs(manifest: dict[str, Any], results: dict[str, Any]) -> dict[s
     """
     build = Path(manifest["_paths"]["build"])
     logs = Path(manifest["_paths"]["reports"]) / "logs"
+    def short_bound(p: dict[str, Any]) -> bool:
+        # A bounded pass that stopped below the requested depth is not settled: its
+        # work (step logs, models) is what a deeper re-run or a tool report needs.
+        try:
+            return str(p.get("status")) == "BMC_PASS" and \
+                int(p.get("effective_depth") or 0) < int(p.get("depth") or 0)
+        except (TypeError, ValueError):
+            return False
+
     keep = {_work_key(p.get("id")) for p in results.get("properties") or []
-            if str(p.get("status")) in KEEP_WORK_STATUSES}
+            if str(p.get("status")) in KEEP_WORK_STATUSES or short_bound(p)}
     settled = {_work_key(p.get("id")) for p in results.get("properties") or []} - keep
     # A bounded-only result keeps its (small) log: it says why the proof did not close.
     keep_log = {_work_key(p.get("id")) for p in results.get("properties") or []

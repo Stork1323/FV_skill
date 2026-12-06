@@ -92,12 +92,40 @@ def load_harness(manifest: dict[str, Any], harness_path: Path | None = None) -> 
     return harness
 
 
+_HEADER_SUFFIXES = (".vh", ".svh", ".h", ".inc")
+
+
+def select_dut_sources(paths: list[Path], top: str) -> list[Path]:
+    """The DUT sources a target needs, as the q3aformal backend stages them.
+
+    A whole-IP file list often holds modules the target never instantiates and
+    headers that are only meant to be `include`d; read as compilation units they
+    can break the read of a target that does not use them.  Keep the modules
+    reachable from ``top`` (plus files that declare no module: packages) and drop
+    headers that a kept file includes (they are still found through the include).
+    """
+    existing = [p for p in paths if p.is_file()]
+    if len(existing) != len(paths) or not top:
+        return list(paths)          # let the reader report the missing file
+    from fv_q3aformal import prune_sources
+    kept, _ = prune_sources(existing, top)
+    # A header is dropped only when an including file sits next to it, so the reader
+    # still finds it (Yosys resolves `include relative to the including file).
+    included: set[Path] = set()
+    for p in kept:
+        if p.suffix not in _HEADER_SUFFIXES:
+            text = p.read_text(encoding="utf-8", errors="replace")
+            for m in re.findall(r'`include\s+"([^"]+)"', text):
+                included.add((p.parent / m).resolve())
+    return [p for p in kept if not (p.suffix in _HEADER_SUFFIXES and p.resolve() in included)]
+
+
 def harness_files(harness: dict[str, Any], prop: dict[str, Any]) -> list[Path]:
     root = Path(harness["_root"])
     files = harness.get("files") or {}
-    out: list[Path] = []
-    for raw in files.get("dut") or []:
-        out.append(_as_path(root, raw))
+    out: list[Path] = select_dut_sources(
+        [_as_path(root, raw) for raw in files.get("dut") or []],
+        str((harness.get("design") or {}).get("top") or ""))
     if files.get("assumptions"):
         out.append(_as_path(root, files["assumptions"]))
     out.append(_as_path(root, prop["monitor_file"]))
@@ -105,18 +133,40 @@ def harness_files(harness: dict[str, Any], prop: dict[str, Any]) -> list[Path]:
     return out
 
 
-def _read_command(harness: dict[str, Any], prop: dict[str, Any]) -> str:
+def generated_files(harness: dict[str, Any], prop: dict[str, Any]) -> list[Path]:
+    """The harness files the skill generates (assumptions, monitor, wrapper)."""
+    root = Path(harness["_root"])
     files = harness.get("files") or {}
-    parts = ["read_verilog -formal -sv"]
-    for inc in files.get("include_dirs") or []:
-        parts.append(f"-I{_qpath(inc)}")
-    for d in files.get("defines") or []:
-        parts.append(f"-D{d}")
-    for f in harness_files(harness, prop):
+    out = [_as_path(root, files["assumptions"])] if files.get("assumptions") else []
+    return out + [_as_path(root, prop["monitor_file"]), _as_path(root, prop["top_file"])]
+
+
+def read_commands(harness: dict[str, Any], files: list[Path], generated: list[Path],
+                  flags: list[str] | None = None) -> str:
+    """``read_verilog`` lines: the RTL as written, then the generated files with
+    ``-noautowire``, so that a name a check reads but no port provides (an internal or
+    misspelled signal) is an error instead of an undriven implicit net. The RTL keeps
+    the Verilog default, since legal RTL may rely on implicit nets."""
+    hfiles = harness.get("files") or {}
+    base = ["read_verilog -formal -sv", *(flags or [])]
+    base += [f"-I{_qpath(inc)}" for inc in hfiles.get("include_dirs") or []]
+    base += [f"-D{d}" for d in hfiles.get("defines") or []]
+    gen = {Path(g).resolve() for g in generated}
+    for f in files:
         if not f.is_file():
             raise FvError(f"harness source not found: {f}")
-        parts.append(_qpath(f))
-    return " ".join(parts)
+    rtl = [f for f in files if Path(f).resolve() not in gen]
+    own = [f for f in files if Path(f).resolve() in gen]
+    lines = []
+    if rtl:
+        lines.append(" ".join(base + [_qpath(f) for f in rtl]))
+    if own:
+        lines.append(" ".join(base + ["-noautowire"] + [_qpath(f) for f in own]))
+    return "\n".join(lines)
+
+
+def _read_command(harness: dict[str, Any], prop: dict[str, Any]) -> str:
+    return read_commands(harness, harness_files(harness, prop), generated_files(harness, prop))
 
 
 def _prep_commands(harness: dict[str, Any], prop: dict[str, Any]) -> list[str]:

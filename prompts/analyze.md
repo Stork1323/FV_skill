@@ -65,11 +65,31 @@ in them.
 5. **Assertions check DUT obligations; assumptions constrain inputs only.** Never
    assume a DUT output, and never assume away the behaviour you are checking.
    Every conditional assertion gets an auto activation cover. Add an explicit
-   cover of each feature's main scenario.
+   cover of each feature's main scenario: without one that is reached, the
+   feature ends `PARTIAL` (see [Covers](#covers)).
+   An assumption is a claim about the neighbour that drives the target
+   (assume-guarantee): take it from the spec's interface rules, keep it as
+   narrow as the rule, and when that neighbour is in the design, check the same
+   rule as an assertion on the neighbour's target. Too many or too strong
+   assumptions hide bugs; an unreachable cover is how you notice.
+   If you narrow the checked configuration for tractability (one mode, a
+   parameter range) rather than because the spec requires it, say so in the
+   item's `reason` and `missing`: behaviour outside it is unchecked.
 6. **Never weaken a property to make it pass.** If a pre-review run fails, read
    the counterexample. If the property misstates the spec, fix the property. If
    the RTL or the spec is at fault, keep the property and record a `findings`
    entry with the owner.
+7. **One behaviour, one property.** Specs often state the same behaviour more
+   than once: a feature row and its requirement, a requirement and the spec's
+   own SVA or invariant row, two requirements that share a condition. Write the
+   check once, on the item that states it most precisely, and list its id in
+   the other items' `covered_by`. Before adding a property, look for an existing
+   one on the same target with the same role, clock, reset and timing whose
+   condition means the same thing (`!a || b` is `a |-> b`; operand order and
+   `x == 1'b0` versus `!x` do not matter). `analyze` rejects such duplicates
+   (`PROPERTY_DUPLICATE`) and warns when one `always` property is implied by
+   another (`PROPERTY_IMPLIED`): keep the narrower one only if its spec point
+   needs a failure of its own.
 
 ## File shape
 
@@ -116,7 +136,7 @@ in them.
 | `verdict` | `formalizable`, `partially_formalizable`, `not_formalizable` |
 | `missing[]` | `{info, from: spec\|rtl\|engineer, recommendation}`. Required for partial and not-formalizable items, except purely structural, physical, process, integration or out-of-scope ones |
 | `properties[]` | contract properties (see `docs/reference.md`). `req` and `feature` are filled in automatically; a property may set its own `target` |
-| `covered_by[]` | property ids of other items that check this point, for example a feature or a spec SVA row checked by requirement properties |
+| `covered_by[]` | property ids of other items that check this point, for example a feature or a spec SVA row checked by requirement properties. An item may have both its own properties and `covered_by`; never copy a property to cite it twice |
 | `findings[]` | `{property, owner, finding}`: what a failing property revealed |
 
 ## Choosing targets
@@ -131,6 +151,43 @@ in them.
   it exercises a spec point (for example 64-bit word pairing), and say so.
 * `analyze` refuses a target that instantiates modules with no RTL (black
   boxes). Add the cell models to `design.json` `rtl.sources`.
+* A module with its own clock and reset ports gives them as the target's
+  `clock` and `reset`.
+* A module without its own clock (a decoder, a hazard/forwarding unit, a
+  load/store aligner, any combinational block) or without its own reset port
+  (a storage array) is still a target of its own: **omit `clock` and `reset`**.
+  `analyze` then checks it inside its nearest clocked parent, on the parent's
+  clock that drives the registers feeding or reading the module (the
+  *corresponding* clock), under that parent's reset. Write the properties on
+  the module's own ports; they may also read the parent's input ports.
+  `summary.md` and `sva_catalog.md` show the parent, the instance and the clock
+  chosen. Nothing is added to the RTL: the skill generates a copy of the parent
+  that exports the module's ports, and the portable SVA binds into the parent.
+  * `context: {"module": "<ancestor>"}` checks it inside a higher ancestor
+    instead, where its inputs come from more of the real design (for example a
+    load/store unit inside the core, where the decoder only produces legal
+    access widths, rather than inside the memory stage, where the stage's
+    inputs are free).
+  * `context: {"instance": "<path>"}` picks the instance when the module is
+    instantiated more than once (the error lists the paths).
+  * When the module touches registers of several clocks of the parent,
+    `analyze` refuses to guess: name the clock its properties sample on in
+    `clock` (and if needed `reset`), as ports of the parent.
+  * Do not set `parameters` on such a target: it takes its configuration from
+    the design top (design.json `parameters`).
+  * Never add debug ports to the RTL to reach a combinational module's signals:
+    make the module a target.
+* Expressions read the target's ports, parameters and spec models only. An
+  internal net is the error `EXPR_INTERNAL_SIGNAL`, even when the spec names it:
+  the checks see only the target's ports. When a point needs internal state,
+  model it from the ports, choose a target whose ports expose it, or classify
+  the item with `reason_class: "not_observable"` (or `"needs_model"`) and say
+  what is missing.
+* A target module must be elaborated under the design top with the top's
+  parameters. A module that only a non-default parameter enables needs those
+  parameters set in `design.json` `parameters`.
+* Assumptions are `kind: "always"` only; see `docs/reference.md` (role/kind
+  combinations) for writing next-cycle and hold rules with `prev()` in `when`.
 
 ## Bounds (required_depth)
 
@@ -160,6 +217,46 @@ a model. Then assert that the DUT ports agree with the model, for example
 A model may read ports, parameters and other models, and `prev/rose/fell/stable`.
 It updates on every clock edge and takes `reset_value` while reset is active.
 
+## What to check in common blocks
+
+Starting points, not a substitute for the spec: check only what the spec states.
+
+* **FIFO / queue.** No write accepted when full and no read when empty (or the
+  spec's overflow/underflow rule); count, full and empty agree with an
+  occupancy model; data leaves in order and unchanged (a reference model of a
+  few entries); simultaneous read and write at empty and at full; reset
+  empties it. Covers: fill to full, drain to empty, read and write in one cycle
+  while full and while empty, pointer wrap.
+* **Counter / timer.** Steps by the specified amount when enabled; holds when
+  not; wraps or saturates at the limit as specified; load or clear priority
+  over counting. Covers: reach the limit, wrap, load in the cycle of a count.
+* **Handshake (valid/ready, req/ack).** The sender keeps valid and the payload
+  stable until accepted (see "hold until" in `rules/30-sva.md`); a transfer
+  happens only when both are high; no response without a request; a response
+  deadline only when the spec gives one. Assert the target's side, assume the
+  other side. Covers: back-to-back transfers, a stall of several cycles, a
+  transfer in the first cycle after reset.
+* **FSM.** Only legal state encodings (`onehot`, or a model of the legal set);
+  each transition the spec names happens only under its condition. Covers:
+  each named state and transition.
+* **Arbiter / bus.** At most one grant (`onehot0`); a grant only to a
+  requester; bounded waiting only with a spec bound. Covers: each requester
+  granted, two requesters at once.
+
+Not formalizable on these backends (classify, do not drop): X-propagation (the
+models are two-valued; `out_of_scope`, recommend a simulation or X-aware check
+to the engineer), glitches and asynchronous timing (`performance_physical`),
+metastability (`cdc_metastability`).
+
+## Covers
+
+Plan covers by category, from the spec: the main scenario of each feature;
+boundaries (empty, full, maximum count, wrap, first and last entry); each
+transition the spec names; back-to-back events; and the crosses the spec ties
+together (a write while full). Write each as a conjunction (`a && b`, never
+`!a || b`) over DUT outputs or spec models, not inputs alone. The validator
+warns on both (`COVER_IMPLICATION_SHAPE`, `COVER_INPUT_ONLY`).
+
 ## Procedure
 
 1. Run `fv.py analyze --scaffold` if there is no analysis yet (`init` already
@@ -178,7 +275,16 @@ It updates on every clock edge and takes `reset_value` while reset is active.
    states that behaviour; otherwise leave it (equivalent mutant, or unspecified).
 7. Self-check:
    * every Mandatory feature has assertions on its main function and at least
-     one cover;
+     one cover of its main scenario, written as a conjunction over outputs or
+     models;
+   * boundaries and back-to-back cases the spec defines have covers too;
+   * every `rose`/`fell` in a `next`/`response` consequent has an event
+     trigger, and every "hold until" uses `stability` with `cycles: 1`;
+   * boolean operators are `&&`, `||`, `!` (never `and`, `or`, `not`);
+   * every assumption comes from an interface rule, and its guarantee is
+     asserted where the neighbour is a target;
+   * no two properties of a target check the same thing (one is in the other
+     item's `covered_by` instead);
    * no item was marked not formalizable just because the behaviour is internal;
    * every missing piece of information names its owner and a recommendation;
    * every target with bounded results has `required_depth` and its reason.

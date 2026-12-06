@@ -143,7 +143,8 @@ if out_dir is not None:
     if not out_dir.parent.is_dir():
         setup_error("output parent missing")
 
-resp = scen["responses"].get(label + "@" + kind) or scen["responses"].get(label) or scen.get("default")
+resp = (scen["responses"].get(f"{label}@{kind}@{opts.get('--frames')}") if opts.get("--frames") else None) \
+    or scen["responses"].get(label + "@" + kind) or scen["responses"].get(label) or scen.get("default")
 if resp is None:
     setup_error("no canned response for " + label)
 if "raw" in resp:
@@ -414,6 +415,31 @@ class MockedQ3A(_FakeQ3ABase):
         pdr = next(c for c in self.prove_calls() if "--evidence-dir" in c)
         self.assertLessEqual(int(pdr[pdr.index("--timeout-ms") + 1]), 300 * 1000 // 2 + 1000)
 
+    def test_bounded_fallback_skips_a_slow_shallow_depth(self):
+        # Regression (015 Timer, S-015_Timer-2): event-mask BMC at frames 2-3 can be slower
+        # than at frames 4+; a timeout at the first depth must not end the ladder.
+        r = self.run_prop("PRP-001", "assert", {
+            "fv_prp_001@proof": {"status": "RESOURCE_LIMIT"},
+            "fv_prp_001@bounded@2": {"status": "TIMEOUT"},
+            "fv_prp_001@bounded@3": {"status": "TIMEOUT"},
+            "fv_prp_001@bounded": {"status": "BOUNDED_PASS"},
+            "fv_q3a_act": {"status": "COVERED"}})
+        self.assertEqual(r["status"], "BMC_PASS", r["error"])
+        frames = [int(c[c.index("--frames") + 1]) for c in self.prove_calls()
+                  if "--frames" in c and "fv_q3a_chk.fv_prp_001" in c]
+        self.assertEqual(frames[:2], [2, 3])
+        self.assertGreater(max(frames), 3)
+        self.assertIn(f"deepest clean bound {max(frames)} steps", " ".join(r.get("notes") or []))
+
+    def test_bounded_fallback_stops_at_a_rejected_depth(self):
+        r = self.run_prop("PRP-001", "assert", {
+            "fv_prp_001@proof": {"status": "RESOURCE_LIMIT"},
+            "fv_prp_001@bounded@2": {"status": "REJECTED"},
+            "fv_prp_001@bounded": {"status": "BOUNDED_PASS"}})
+        self.assertNotIn(r["status"], ("BMC_PASS", "PROVEN"))
+        frames = [c for c in self.prove_calls() if "--frames" in c and "fv_q3a_chk.fv_prp_001" in c]
+        self.assertEqual(len(frames), 1)
+
     def test_vacuity_detected(self):
         r = self.run_prop("PRP-001", "assert", {
             "fv_prp_001": {"status": "PROVEN"},
@@ -518,6 +544,60 @@ class MockedQ3A(_FakeQ3ABase):
                                                "fv_q3a_cov_free": {"status": "COVERED"}},
                           cfg={"engine": "bmc"})
         self.assertEqual(r["status"], "NOT_REACHED_WITHIN_BOUND")
+
+    def test_cover_searches_a_bounded_witness_before_pdr(self):
+        # Regression (riscv_v2 core, PRP-F07-03): PDR spent the whole 300 s budget (TIMEOUT)
+        # on a cover that a 16-step bounded check reaches in 2 s; the bounded fallback after
+        # PDR never ran because no time was left.
+        r = self.run_prop("COV-001", "cover", {"fv_cov_001@bounded": {"status": "COVERED", "trace": True},
+                                               "fv_cov_001@proof": {"status": "TIMEOUT"}})
+        self.assertEqual(r["status"], "COVERED", r["error"])
+        calls = [c for c in self.prove_calls() if "fv_q3a_chk.fv_cov_001" in c]
+        self.assertEqual(len(calls), 1, calls)                     # PDR never ran
+        self.assertIn("--frames", calls[0])
+        self.assertLessEqual(int(calls[0][calls[0].index("--timeout-ms") + 1]), 30 * 1000)
+        # A bounded miss leaves the rest of the budget to PDR, which decides.
+        r = self.run_prop("COV-001", "cover", {"fv_cov_001@bounded": {"status": "BOUNDED_COVER_MISS"},
+                                               "fv_cov_001@proof": {"status": "UNREACHABLE"},
+                                               "fv_q3a_cov_free": {"status": "UNREACHABLE"}})
+        self.assertEqual(r["status"], "PROVEN_UNREACHABLE", r["error"])
+        # ... and when PDR is inconclusive, the clean bound is reported, not a TIMEOUT.
+        r = self.run_prop("COV-001", "cover", {"fv_cov_001@bounded": {"status": "BOUNDED_COVER_MISS"},
+                                               "fv_cov_001@proof": {"status": "TIMEOUT"},
+                                               "fv_q3a_cov_free": {"status": "TIMEOUT"}})
+        self.assertEqual(r["status"], "NOT_REACHED_WITHIN_BOUND", r["error"])
+        # cover_bounded_first_s = 0 restores PDR first (bounded only after an inconclusive PDR).
+        before = len(self.prove_calls())
+        r = self.run_prop("COV-001", "cover", {"fv_cov_001@bounded": {"status": "COVERED"},
+                                               "fv_cov_001@proof": {"status": "RESOURCE_LIMIT"}},
+                          cfg={"cover_bounded_first_s": 0})
+        self.assertEqual(r["status"], "COVERED", r["error"])
+        first = [c for c in self.prove_calls()[before:] if "fv_q3a_chk.fv_cov_001" in c][0]
+        self.assertNotIn("--frames", first)
+
+    def test_reset_rooted_window_fits_pdr_offset_limit(self):
+        # depth 64 gives a default window of 128; with a 2-sample reset prefix the
+        # final sample offset must still be <= 128 (the tool rejects 129).
+        import re as _re
+        harness = self.harness
+        def deep_harness():
+            h = harness()
+            h["formal"]["depth"] = 64
+            return h
+        self.harness = deep_harness
+        try:
+            r = self.run_prop("COV-001", "cover", {"fv_cov_001": {"status": "COVERED"}})
+            self.assertEqual(r["status"], "COVERED", r["error"])
+            chk, _, _ = self._generated("COV-001")
+            m = _re.search(r"##\[0:(\d+)\]", chk)
+            self.assertIsNotNone(m, chk)
+            prefix = chk[:m.start()].count("##1")
+            self.assertLessEqual(prefix + int(m.group(1)), q3a.PDR_MAX_DEPTH_LIMIT, chk)
+            self.assertEqual(int(m.group(1)), q3a.PDR_MAX_DEPTH_LIMIT - prefix)
+        finally:
+            self.harness = harness
+        self.assertEqual(q3a.seq_span("a ##[2:4] b [*3]"), 6)
+        self.assertIsNone(q3a.seq_span("a |-> ##[1:$] b"))
 
     def test_assumption_statuses(self):
         r = self.run_prop("ASM-001", "assume", {"fv_q3a_act": {"status": "COVERED", "trace": True}})
@@ -1142,6 +1222,176 @@ class LiveQ3A(unittest.TestCase):
             self.assertEqual(cov["status"], "PROVEN_UNREACHABLE", cov["error"])
 
 
+class CampaignRegressions(unittest.TestCase):
+    """Fixes from the 2026-12 IP campaign (formal-sva + q3aformal vs SymbiYosys)."""
+
+    def test_q3a_vcd_shows_last_frame_in_cycle_table(self) -> None:
+        from fv_waveform import _parse_vcd, cycle_table
+        window = {"frame_count": 4, "signals": [
+            {"name": "__q3a_event_clk", "width": 1, "changes": [[0, "1"]]},
+            {"name": "x", "width": 4, "changes": [[0, "0"], [1, "1"], [2, "2"], [3, "3"]]}]}
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "t.vcd"
+            q3a.write_vcd(path, window, ["clk"])
+            table = cycle_table(_parse_vcd(path), ["x"], "clk")
+        self.assertEqual(table["rows"][0]["values"], ["0", "1", "2", "3"])
+
+    def test_size_cast_selects_r010_or_event_profile(self) -> None:
+        design = {"clocks": [{"signal": "clk"}]}
+        version = {"parsed": False}
+        dut = "module t; always_ff @(posedge clk) q <= W'(d + 1); endmodule"
+        prof, _ = q3a.choose_profile({}, dut, "", design, version)
+        self.assertEqual(prof, q3a.PROFILE_P0_R010)
+        chk = "a: assert property (@(posedge clk) $stable(d));"
+        prof, _ = q3a.choose_profile({}, dut, chk, design, version)
+        self.assertEqual(prof, q3a.PROFILE_EVENT)
+        prof, _ = q3a.choose_profile({}, "module t; assign y = '{default: 0}; endmodule", "", design, version)
+        self.assertEqual(prof, q3a.PROFILE_P0)
+
+    def test_exec_kills_process_group_on_timeout(self) -> None:
+        import time
+        script = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); time.sleep(30)"
+        t0 = time.monotonic()
+        res = q3a._exec([sys.executable, "-c", script], Path.cwd(), 1.0)
+        self.assertTrue(res["timed_out"])
+        self.assertLess(time.monotonic() - t0, 15.0)
+
+    def test_enum_ports_are_connected_through_a_cast(self) -> None:
+        # Regression (riscv_v2 csr_file): q3aformal rejects a logic actual on an enum port
+        # ("enum input port 'i_csr_op' requires an actual of the same enum type").
+        rtl = ("package p;\n  typedef enum logic [1:0] {A = 2'b00, B = 2'b01} e_t;\n"
+               "  typedef enum logic {X, Y} unused_t;\nendpackage\n"
+               "module dut\n  import p::*;\n (\n  input  logic       clk, // e_t in a comment\n"
+               "  input  e_t         op,\n  input  p::e_t      op2,\n  input  logic [1:0] raw,\n"
+               "  output e_t         st\n);\n  typedef enum logic {L0, L1} local_t;\n"
+               "  assign st = op;\nendmodule\n")
+        casts = q3a.enum_port_casts(rtl, "dut")
+        self.assertEqual(casts, {"op": "p::e_t", "op2": "p::e_t"})
+        self.assertEqual(q3a.enum_port_casts(rtl, "other"), {})
+        harness = {"design": {"top": "dut"}, "interface": {"ports": [
+            {"name": "clk", "direction": "input", "width": 1},
+            {"name": "op", "direction": "input", "width": 2, "dims": ["[1:0]"]},
+            {"name": "op2", "direction": "input", "width": 2, "dims": ["[1:0]"]},
+            {"name": "raw", "direction": "input", "width": 2, "dims": ["[1:0]"]},
+            {"name": "st", "direction": "output", "width": 2, "dims": ["[1:0]"]}]}}
+        text = q3a.wrapper_text(harness, ["clk", "op"], casts=casts)
+        self.assertIn(".op(p::e_t'(op))", text)
+        self.assertIn(".op2(p::e_t'(op2))", text)
+        self.assertIn(".raw(raw)", text)
+        self.assertIn(".st(st)", text)
+        prof, why = q3a.choose_profile({}, "module dut(input logic clk); endmodule", "", {}, {},
+                                       wrapper_casts=True)
+        self.assertEqual(prof, q3a.PROFILE_P0_R010)
+        self.assertTrue(any("enum casts" in w for w in why), why)
+
+    def test_default_memory_budget_is_shared_by_parallel_runs(self) -> None:
+        from fv_q3aformal import default_memory_mib
+        import os
+        ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
+        four = default_memory_mib({"parallel_jobs": 4})
+        self.assertEqual(four, max(1024, min(8192, int(ram * 0.6 / 4))))
+        self.assertLessEqual(4 * four, max(4096, int(ram * 0.6) + 4))
+        # an explicit budget applies to each run
+        self.assertEqual(default_memory_mib({"memory_mib": 3000, "parallel_jobs": 4}), 3000)
+
+    def test_exec_kills_a_run_above_its_memory_limit(self) -> None:
+        # Regression (006 AHB2AXI, issue report P4): q3aformal ignored --memory-mib and
+        # filled RAM and swap; the adapter now kills the process group above a hard limit.
+        import time
+        script = "import time; b = b'x' * (400 << 20); time.sleep(30)"
+        t0 = time.monotonic()
+        res = q3a._exec([sys.executable, "-c", script], Path.cwd(), 60.0, memory_limit_mib=150)
+        self.assertLess(time.monotonic() - t0, 20.0)
+        self.assertFalse(res["timed_out"])
+        self.assertGreater(res["memory_exceeded_mib"], 150)
+        status, _obj, err = q3a.classify(res)
+        self.assertEqual(status, "RESOURCE_LIMIT")
+        self.assertIn("--memory-mib", err)
+        self.assertEqual(q3a.hard_memory_mib(8192), 10752)
+        ok = q3a._exec([sys.executable, "-c", "print('{}')"], Path.cwd(), 30.0, memory_limit_mib=150)
+        self.assertEqual(ok["returncode"], 0)
+        self.assertNotIn("memory_exceeded_mib", ok)
+
+    def test_sby_completed_steps(self) -> None:
+        import fv_sby
+        log = ("engine_0: ##   0:00:00  Checking assumptions in step 3..\n"
+               "engine_0: ##   0:00:01  Checking assertions in step 4..\n")
+        self.assertEqual(fv_sby._completed_steps(log), 4)
+        self.assertEqual(fv_sby._completed_steps(""), 0)
+
+    def test_evidence_quotes_ignore_markdown_escapes(self) -> None:
+        from fv_common import normalize_text
+        self.assertEqual(normalize_text(r"GPIO\_CAP\_CTL.EN \[3:0\]"), normalize_text("GPIO_CAP_CTL.EN [3:0]"))
+
+    def test_select_dut_sources_drops_unused_modules_and_included_headers(self) -> None:
+        from fv_yosys import select_dut_sources
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "defs.svh").write_text("localparam int A [2] = '{1, 2};\n")
+            (d / "top.sv").write_text('`include "defs.svh"\nmodule top; sub u_s(); endmodule\n')
+            (d / "sub.sv").write_text("module sub; endmodule\n")
+            (d / "other.sv").write_text("module other; endmodule\n")
+            (d / "pkg.sv").write_text("package p; endpackage\n")
+            paths = [d / n for n in ("defs.svh", "pkg.sv", "top.sv", "sub.sv", "other.sv")]
+            kept = [p.name for p in select_dut_sources(paths, "top")]
+        self.assertEqual(kept, ["pkg.sv", "top.sv", "sub.sv"])
+
+    def test_both_edge_clock_keeps_posedge_reset_model(self) -> None:
+        # 012 phy: init lists i_clk_core and i_clk_core@negedge; the later negedge entry
+        # used to overwrite the edge of every reset helper on i_clk_core (q3a RTL-024).
+        clocks = [{"name": "clk", "signal": "clk", "edge": "posedge"},
+                  {"name": "clk@negedge", "signal": "clk", "edge": "negedge"},
+                  {"name": "nclk", "signal": "nclk", "edge": "negedge"}]
+        self.assertEqual(q3a.clock_edges(clocks), {"clk": "posedge", "nclk": "negedge"})
+        self.assertEqual(q3a.clock_edges(list(reversed(clocks)))["clk"], "posedge")
+        harness = {"interface": {"ports": [{"name": n, "direction": "input"} for n in ("clk", "nclk", "rst_n")]},
+                   "design": {"clocks": clocks, "resets": [{"name": "rst_n", "signal": "rst_n", "active": "low",
+                                                            "clock": "clk", "cycles": 2}]}}
+        spec = q3a.reset_specs(harness, {})[0]
+        self.assertEqual((spec["clock"], spec["edge"]), ("clk", "posedge"))
+        target = {"inner": "@(posedge clk) disable iff (!rst_n) 1'b1", "label": "fv_p", "role": "assert"}
+        for guard in (False, True):
+            out = q3a.build_helpers(target, [spec], 2, 4, harness["design"], "monotonic", pulse_guard=guard)
+            text = "\n".join(list(out["helpers"].values()) + out["aux"] + list(out["toggles"].values()))
+            self.assertNotIn("negedge clk", text)
+            self.assertIn("posedge clk", text)
+
+    def test_multiclock_sby_checks_sample_on_property_edge(self) -> None:
+        # 012 PRP-MEM009-01: under multiclock on, a combinational check also judged the
+        # half cycle between the rising edge and a same-clock falling-edge flop update.
+        import shutil
+        import subprocess
+        import fv_render
+        import fv_sby
+        block = fv_render._check_block("clk", "posedge")
+        self.assertEqual(block[0], "`ifdef FV_MULTICLOCK")
+        self.assertIn("  always @(posedge clk) begin", block)
+        self.assertIn("  always @* begin", block)
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "a.sv"
+            f.write_text("module a; endmodule\n")
+            self.assertIn("-DFV_MULTICLOCK", fv_sby._read_command({}, [f], True))
+            self.assertNotIn("-DFV_MULTICLOCK", fv_sby._read_command({}, [f], False))
+            if not shutil.which("sby"):
+                self.skipTest("sby not installed")
+            body = "\n".join(block + ["    if (!init && rst_n) assert(r_f {op} r_r);", "  end"])
+            src = ("module m (input logic clk, input logic rst_n, input logic d);\n"
+                   "  logic r_r, r_f;\n"
+                   "  always_ff @(posedge clk or negedge rst_n) if (!rst_n) r_r <= 1'b0; else r_r <= d;\n"
+                   "  always_ff @(negedge clk or negedge rst_n) if (!rst_n) r_f <= 1'b0; else r_f <= r_r;\n"
+                   "  reg init = 1'b1;\n  always @(posedge clk) init <= 1'b0;\n"
+                   "  always @(*) if (init) assume(!rst_n); else assume(rst_n);\n"
+                   "{body}\nendmodule\n")
+            for name, op, want in (("holds", "==", "PASS"), ("broken", "!=", "FAIL")):
+                (Path(tmp) / f"{name}.sv").write_text(src.format(body=body.format(op=op)))
+                (Path(tmp) / f"{name}.sby").write_text(
+                    "[options]\nmode bmc\ndepth 8\nmulticlock on\n[engines]\nsmtbmc\n[script]\n"
+                    f"read_verilog -formal -sv -DFV_MULTICLOCK {name}.sv\nprep -top m\n[files]\n{name}.sv\n")
+                out = subprocess.run(["sby", "-f", f"{name}.sby"], cwd=tmp, capture_output=True,
+                                     text=True, timeout=120).stdout
+                self.assertIn(f"DONE ({want}", out, name)
+
+
 if __name__ == "__main__":
     unittest.main()
 
@@ -1149,16 +1399,37 @@ if __name__ == "__main__":
 class BoundedPassActivationTests(unittest.TestCase):
     """A BMC_PASS counts only if the reached bound is past reset and contains a trigger."""
 
-    def _run(self, act_status: str, clocks: int = 1, n_cycles: int = 2):
+    def _run(self, act_status: str, clocks: int = 1, n_cycles: int = 2, window: int = 0):
         import fv_q3aformal as q
         r = object.__new__(q._Run)
         r.design = {"clocks": [{"signal": f"clk{i}"} for i in range(clocks)]} if clocks > 1 \
             else {"clock": {"signal": "clk"}}
+        r.prop = {"id": "P", "window": window}
         r.n_cycles = n_cycles
         r.helpers = {"items": {"fv_q3a_act": "..."}, "antecedent": "req"}
         r.remaining = lambda: 100.0
-        r.phase = lambda *a, **k: {"status": act_status}
+        r.frames_asked: list[int] = []
+
+        def phase(*_a, **k):
+            r.frames_asked.append(k.get("frames"))
+            return {"status": act_status}
+        r.phase = phase
         return r
+
+    def test_trigger_must_leave_room_for_the_whole_attempt(self) -> None:
+        # A response with max_delay 3: the trigger is searched 3 steps before the bound.
+        res = {"status": "BMC_PASS"}
+        r = self._run("COVERED", window=3)
+        r.activation_within_bound(res, 10)
+        self.assertEqual(r.frames_asked, [7])
+        self.assertEqual(res["status"], "BMC_PASS")
+        # No room left after the reset prefix: nothing was checked to its end.
+        res = {"status": "BMC_PASS"}
+        r = self._run("COVERED", window=7)
+        r.activation_within_bound(res, 10)
+        self.assertEqual(r.frames_asked, [])
+        self.assertEqual(res["status"], "VACUOUS_PASS")
+        self.assertIn("at least 7 cycle", res["vacuity_detail"]["reason"])
 
     def test_trigger_beyond_reached_bound_is_vacuous(self) -> None:
         res = {"status": "BMC_PASS"}

@@ -12,7 +12,7 @@ the file, builds `formal/targets/<id>/` per target and writes the two reports.
 
 | Key | Content |
 |---|---|
-| `targets[]` | `{id, module, parameters, clock, reset, clocks?, resets?, models[], depth?, required_depth?, required_depth_reason?, reset_plan?, not_proven?, description}`; one engine project per target |
+| `targets[]` | `{id, module, parameters, clock, reset, clocks?, resets?, context?, models[], depth?, required_depth?, required_depth_reason?, reset_plan?, not_proven?, description}`; one engine project per target. Without `clock` and `reset` (or with `context`) the target is checked inside its clocked parent: see [Targets without a clock of their own](#targets-without-a-clock-of-their-own) |
 | `items[]` | `{id, kind, spec_ids[], feature, source?, quote?, statement, verdict, reason_class, reason, missing[], target, properties[], covered_by[], findings[]}` |
 
 Evidence: for ID-defined points `source`/`quote` are pre-filled by the scaffold from the
@@ -31,7 +31,10 @@ Validation codes:
 | `MISSING` | a partial or not-formalizable item does not say what is missing, from whom, and the recommendation |
 | `PROPERTIES` / `COVERED_BY` | formalizable items need properties or `covered_by`; not-formalizable items have none |
 | `PROPERTY_TARGET` / `TARGET` | an unknown target, or a module not in the RTL |
+| `PROPERTY_DUPLICATE` | two properties of one target check the same thing: same role, clock, reset handling and timing, and logically equivalent conditions (`!a \|\| b` is `a \|-> b`; operand order, redundant parentheses, `x == 1'b0` versus `!x` do not matter). Keep one and list it in the other item's `covered_by` |
+| `PROPERTY_IMPLIED` | warning: an `always` property is implied by another one on the same target (whenever the stronger holds, it holds). Keep it only if its spec point needs a failure of its own; otherwise cite the stronger one in `covered_by` |
 | `BLACKBOX` | the target instantiates modules with no RTL; add models to `rtl.sources` or `formal.allow_blackboxes` |
+| `TARGET_CONTEXT` | a target checked inside its parent cannot be placed: the module has several instances (name `context.instance`), touches registers of several parent clocks (name `clock`), has no clocked ancestor, sets `parameters`, or the parent's source cannot be copied (instance in a generate loop, positional connections) |
 | `FINDING` | a malformed findings entry |
 | `REQUIRED_DEPTH` | `required_depth` is not a positive integer, has no reason, or exceeds the target `depth` (warning) |
 
@@ -63,6 +66,30 @@ Commands:
 | `fv.py approve-sva --design D --reviewer NAME [--confirm <digest12>]` | human approval of the project SVA catalog (covers every target). In a terminal it asks you to type the digest prefix; without one (IDE run button, pipe) it prints the digest and the exact `--confirm` command to run after review |
 | `fv.py all --design D` | ordered run of every target after approval; reports updated |
 
+## Targets without a clock of their own
+
+A combinational module (or one without its own reset port) has no cycle of its own: its
+inputs change when the registers around it change. Such a target omits `clock` and
+`reset`, and `analyze` checks it inside a clocked ancestor P (`fv_context.py`):
+
+| Step | What happens |
+|---|---|
+| Instance | the module's instance under the design top. Several instances: name one in `context.instance` (the error lists the paths). Instances in a generate loop or an instance array are refused |
+| Context module P | the nearest ancestor that has registers, or `context.module` (any ancestor, for example the top, for more realistic inputs) |
+| Clock | the clock of P that drives the registers in the fan-in of the module's inputs, the fan-out of its outputs and inside it (structural register graph of P, `fv_domains`). Several such clocks: name one in `clock` (a port of P). None: P's only clock |
+| Reset | the reset of those registers (polarity and async/sync from the RTL), `cycles` from design.json; or `reset` (a port of P) |
+| Several clocks in P | every clock of P is declared to the backends with its reset; the target's properties and spec models default to the corresponding clock unless they name `clock`/`domain` |
+| Harness | `formal/targets/<id>/formal/context/fv_ctx_<id>.sv`: a renamed copy of P and of every module between P and the instance, exporting the module's ports as `fv_probe_*` outputs (an unconnected output is connected to its probe), and the top `fv_ctx_<id>` whose inputs are P's inputs and whose outputs are the module's ports. A P input named like a module port of another net is renamed `ctx_<name>`. The user's RTL is not modified |
+| Expressions | the module's ports, P's input ports, the module's resolved integer parameters, spec models |
+| Portable SVA | `fv_sva_checker.sv` ends with `bind P fv_sva_checker fv_bind (.clk(clk), .a(u_inst.a), ...)`: hierarchical references into the instance, for simulators and commercial formal tools |
+| Cache | `context/context.json` holds the resolution; it is redone when the RTL, the settings, the frontend build or the target's `module`/`context`/`clock`/`reset` change |
+
+P's inputs are free, so a property that depends on the design around P is checked only up
+to that. Choose a higher `context.module` when the module's inputs must come from the real
+pipeline (an access width only the decoder constrains); keep the nearest parent for speed.
+`summary.md` (Targets), `formalizability.md` and `sva_catalog.md` show the context, the
+instance, the clock and the reason it was chosen.
+
 ## Spec models
 
 Contract key `models` (also `targets[].models` in the analysis):
@@ -82,7 +109,7 @@ every monitor that uses them.
 Validator codes:
 * `MODEL_SCHEMA`, `MODEL_NAME`, `MODEL_WIDTH`, `MODEL_NEXT`,
   `MODEL_RESET_VALUE`: a malformed model;
-* `MODEL_SIGNAL`: `next` reads an unknown signal;
+* `MODEL_SIGNAL`: `next` reads an unknown or internal (non-port) signal;
 * `MODEL_DOMAIN`, `MODEL_DOMAIN_REQUIRED`: a missing or mismatched clock domain;
 * `EXPR_MODEL` (info): marks a property that relies on a model.
 
@@ -245,12 +272,14 @@ Optional q3aformal keys:
 | Key | Purpose |
 |---|---|
 | `profile_auto` | default `true` |
-| `reset_model` | `monotonic` (default) or `free` |
-| `reset_window` | search window after reset for covers and witnesses |
+| `reset_model` | `monotonic` (default) or `free` (experimental). `monotonic` matches `scope.reset_plan: initial_only`; with the default plan `free`, q3aformal does not explore a reset asserted again in mid-operation (noted in each result), while SymbiYosys/Yosys do |
+| `reset_window` | search window after reset for covers and witnesses (default `max(32, 2 × depth)`). It is reduced automatically so that reset prefix + window + the property's own sequence span stay within the tool's 128-sample PDR offset limit; the reduction is noted in the result |
 | `pdr_max_depth` | at most 128 |
 | `max_queries` | query budget |
 | `induction_k` | k for the induction engine |
-| `bounded_fallback` | default `true`: an inconclusive PDR is followed by a bounded check, which can give `BMC_PASS` |
+| `memory_mib` | memory budget of one run, passed as `--memory-mib` (default: 60% of RAM divided by the runs that execute at the same time under `--jobs`, at most 8 GiB; a value set here applies to each run). The adapter also samples the run's resident memory every second and kills it at 1.25 × this value + 512 MiB (a `TIMEOUT` result naming the limit), because q3aformal does not keep to the budget in every phase |
+| `cover_bounded_first_s` | default `30`: covers, activation covers and assumption witnesses first run a bounded witness search on at most this many seconds (and at most 15 % of the remaining budget), then PDR with the rest. A witness is usually shallow and the bounded check finds it in seconds where PDR can spend the whole budget. `0` runs PDR first |
+| `bounded_fallback` | default `true`: an inconclusive PDR is followed by bounded checks of growing depth, which can give `BMC_PASS`. A depth that runs out of time does not end the series: event-mask check time is not monotonic in depth, and a clean deeper bound covers the shallower ones |
 
 Multi-domain designs on Q3AFORMAL:
 * Each reset's prefix is counted in its own clock, and `release_after` is honoured.
@@ -308,14 +337,26 @@ An answer is rejected, and the question stays open, when any of these hold:
 | Kind | Fields | Meaning |
 |---|---|---|
 | `always` | `expr`, optional `when` | `when \|-> expr` on every non-reset cycle |
-| `next` | `trigger`, `expr`, optional `when` | trigger at *t* gives expr at *t+1* |
+| `next` | `trigger`, `expr`, optional `when` | trigger at *t* gives expr at *t+1*. If `expr` must hold in the trigger cycle itself (for example the cycle reset is released), use `always` with `when` |
 | `response` | `trigger`, `response`, `min_delay`, `max_delay` (1..64) | response in `[t+min, t+max]` |
-| `stability` | `trigger`, `signal`, `cycles` | `signal` stable for `cycles` edges after trigger |
+| `stability` | `trigger`, `signal`, `cycles` | `signal` keeps its trigger-cycle value for `cycles` edges after the trigger. For "held until accepted" use `cycles: 1` with the stall as trigger (`o_valid && !i_ready`): it re-arms on every stall cycle, so it covers a stall of any length and includes the accepting edge. `cycles: N` demands N edges even when the transfer is accepted sooner |
 | `reset_value` | `expr` | async reset: `expr` holds while reset is active. Sync reset: `expr` holds on the edge **after** a sampled reset cycle (the flops take the value at that edge), even if reset was released meanwhile; a value required *during* a sync reset cycle is an `always` with `when: <reset active>` and `disable_reset: false` |
 | `cover` | `expr`, optional `when` | reachability; `role: "cover"` only |
 
 Roles are `assert`, `assume` and `cover`. Severity is `error` (the default for
-assertions), `warning` or `info`.
+assertions), `warning` or `info`. The native SVA action block follows it (`$error`,
+`$warning`, `$info`); in formal a failure is a failure at any severity.
+
+Role/kind combinations (`PROP_ROLE_KIND`):
+
+* `role: "cover"` ⇔ `kind: "cover"`.
+* `role: "assume"` only with `kind: "always"`. Its `expr` may read inputs, parameters
+  and models built only from inputs (`ASSUME_OUTPUT` otherwise); its `when` may read
+  DUT outputs (warning `ASSUME_OUTPUT_GUARD`). Write a "next-cycle" or "hold"
+  environment rule as `always` with history in the guard, for example "the request
+  stays high until it is accepted":
+  `{"kind": "always", "role": "assume", "when": "prev(i_req) && !prev(o_ack)", "expr": "i_req"}`.
+* `response`, `stability` and `reset_value` are assertions only.
 
 These optional fields are validated and carried into the results:
 
@@ -353,17 +394,46 @@ Validator codes:
 ### Expression subset
 
 ```
-signals     top-level ports (preferred); internal design state such as a CSR, counter, FIFO
-            or FSM register is accepted with warning EXPR_INTERNAL_SIGNAL when the selected
-            backend can observe it in the flattened top
+signals     ports of the target and spec models only. Internal design state (a CSR,
+            counter, FIFO or FSM register) is an error, EXPR_INTERNAL_SIGNAL: the checks
+            see only the target's ports, so neither backend can observe it. Model the
+            state from ports, pick a target whose ports expose it, or classify the spec
+            point not_observable. A model's `next` reads ports, parameters and models
+            only (MODEL_SIGNAL). Generated files are read with -noautowire, so a name
+            no port provides is a Yosys error, never an undriven implicit net
 constants   4'd15, 8'hFF, '0, '1, parameters (resolved at render time)
 operators   ! ~ & | ^ && || == != === !== < <= > >= << >> + - * / % ?:
+            (not `inside`, `dist` or `matches`: EXPR_OPERATOR. Yosys cannot parse them and
+            the q3aformal P0 profiles reject them; write `(x == 2'd0) || (x == 2'd1)`.
+            Not `and`, `or`, `not` either: in SVA they are property operators, not
+            boolean ones; write `&&`, `||`, `!`)
 functions   prev(x) rose(x) fell(x) stable(x) onehot(x) onehot0(x)
 ```
 
-History functions take only a port, or a constant slice of a port. They cannot
-be nested and are not allowed in `reset_value`. X/Z literals, `$past`, `|->`,
+History functions take only a port (or model), or a constant slice or bit-select
+of one (`prev(o_cnt[3:0])`, `rose(o_st[2])`), never an expression: write
+`prev(a) && !prev(b)`, not `prev(a && !b)` (`EXPR_ARG`). They cannot
+be nested and are not allowed in `reset_value`. History of the reset itself
+(`!prev(i_rst_n) && i_rst_n`, `rose(i_rst_n)`) needs `disable_reset: false`: checks and
+their history are sampled only outside reset, so otherwise the condition is constant or
+never true (`PROP_RESET_HISTORY`). X/Z literals, `$past`, `|->`,
 `|=>`, `##` and repetition are rejected.
+
+Idioms: "changes" on a bus is `x != prev(x)` (`rose`/`fell` take one bit); "at most one
+bit changes" (a Gray-coded pointer) is `onehot0(x ^ prev(x))`; "exactly one" is
+`onehot(x)`.
+
+### Shape checks
+
+Legal properties that check less than they appear to:
+
+| Code | Kind | Meaning |
+|---|---|---|
+| `COVER_IMPLICATION_SHAPE` | warning | A cover written as an implication (`!a \|\| b`, `a ? b : 1'b1`) is reached by any trace where `a` is false. Cover the scenario: `a && b`. |
+| `COVER_INPUT_ONLY` | warning | A cover that reads only inputs (or models built from inputs) shows the assumptions allow the stimulus, not that the design reacts. Keep it when that is its purpose, and cover the reaction (an output or a spec model) separately. |
+| `EDGE_AFTER_LEVEL_TRIGGER` | warning | A `next`/`response` consequent uses `rose`/`fell` while the trigger is a level. A trigger that holds two cycles starts a second attempt that needs a second edge, so the check fails while the signal just stays at its new value. Trigger on the event, or check the level. |
+| `PROP_RESET_DISABLED` | error | The condition requires reset active, but the property is disabled while reset is active, so it is never evaluated. Use `reset_value`, or `disable_reset: false` for the release cycle. |
+| `ASSUME_OUTPUT_GUARD` | warning | An assumption's guard reads a DUT output. The message also names guard outputs that no assertion checks: the environment rule then relies on design behaviour nothing verifies (assume-guarantee). |
 
 ## Statuses
 
@@ -384,8 +454,20 @@ be nested and are not allowed in `reset_value`. X/Z literals, `$past`, `|->`,
 ### Activation (non-vacuity)
 
 Each assertion with a `trigger` or `when` gets an auto activation cover,
-`ACT-<REQ>-NN`, unless an explicit cover with the same condition exists. The
-assertion's `activation.status` is one of:
+`ACT-<REQ>-NN`. The cover asks for the trigger **early enough for the attempt to
+finish inside the bound**: W cycles before it, with W = 1 for `next`, `max_delay` for
+`response`, `cycles` for `stability`, and 0 for `always`, `reset_value` and
+cross-domain responses. Assertions are weak at the bound: an attempt that starts in
+the last W cycles is cut off and can never fail, so a bounded pass witnessed only by
+such a trigger checked nothing. The cover is rendered `(trigger) ##W 1'b1`; its title
+says "trigger at least W cycle(s) before the bound".
+
+A cover that already states the same activation (same clock, reset handling, window
+and an equivalent condition) is reused instead: an explicit cover (window 0, so only
+for `always` assertions), or the `ACT-*` of an earlier assertion with the same
+trigger, window and depth (its title lists every assertion it activates;
+`--property ID` runs it with each of them). The assertion's `activation.status` is
+one of:
 
 | Activation | Meaning |
 |---|---|
@@ -405,9 +487,9 @@ listed worst first:
 | `BLOCKED_BY_QUESTION` | ambiguity must be resolved by the spec/RTL owner before the feature can be checked | yes |
 | `NOT_CHECKED` | no assertion checks the feature | yes |
 | `NOT_EXERCISED` | no witness shows the feature ever happens | yes |
-| `PARTIAL` | some clauses are unformalized, activation is unchecked, or a question is open | no (warning) |
+| `PARTIAL` | some clauses are unformalized, activation is unchecked, a question is open, or no explicit cover of the feature's scenario was reached (activation witnesses only show the checks were triggered) | no (warning) |
 | `BOUNDED` | everything passes, but some checks only to the bound | no (strict closure blocks) |
-| `DEMONSTRATED` | every requirement formalized, every assertion proven and activated, at least one witness | - |
+| `DEMONSTRATED` | every requirement formalized, every assertion proven and activated, and an explicit scenario cover reached (`scenario_covers`) | - |
 
 Before any proof runs, the pipeline also fails with `FEATURE_NOT_CHECKED` when a
 Mandatory feature has a clear temporal requirement but no assertion.
@@ -454,6 +536,10 @@ one review item per class for the verification engineer. Before the run,
   (`reset_plan`); spec-stated ordering is declared with `release_after`.
 * Clocks are independent: SymbiYosys `multiclock on`, the Q3AFORMAL event-mask profile.
   Yosys `sat` refuses multi-clock designs. Bounds count global steps (any clock edge).
+  Under `multiclock on` (also used when the RTL clocks flops on both edges of one clock)
+  each assertion is sampled on its own property edge, as SVA samples it. It is not judged
+  at the intermediate steps of other edges. Covers are still evaluated at every global
+  step.
 * Every domain that holds state needs an activated assertion (`DOMAIN_NOT_CHECKED` /
   `NOT_EXERCISED` block signoff). Metastability, MTBF and RDC ordering are out of scope.
 
@@ -486,8 +572,12 @@ configured depth. Editing `required_depth` does not make results stale.
 `fv.py mutate --design D [--target ID] [--max-mutants 20] [--timeout 60]` makes small,
 deterministic bug mutants of each target's RTL (the target module and its sub-hierarchy,
 library cells excluded): negated `if` conditions (not reset conditions), `==`/`!=`,
-`+`/`-`, `1'b0`/`1'b1`, a register stuck at its value, an output tied to 0. Each mutant
-runs the target's passing assertions (bounded, short budget) and stops at the first FAIL.
+`+`/`-`, `1'b0`/`1'b1`, a register stuck at its value, an output tied to 0, `&&`/`||`,
+a comparison with or without equality (`<`/`<=`, `>`/`>=`; never an assignment or a
+`for` header), and the constant a comparison tests off by one (`== 15` to `== 14`).
+The last three are boundary and logic slips that checks of typical values miss. Each
+mutant runs the target's passing assertions (bounded, short budget) and stops at the
+first FAIL.
 
 | Mutant status | Meaning |
 |---|---|
@@ -513,7 +603,7 @@ It needs current results (`analyze --run`) and is a quality measure, not evidenc
 | `TRIGGER_UNCOVERED` / `GUARD_UNCOVERED` | warning | No witness shows the trigger or guard is reached. |
 | `COVER_UNREACHABLE` | warning | A cover was not reached within the depth. |
 | `CONSTRAINT_UNGUARDED` / `CONSTRAINT_CONSTANT` | warning | An assumption applies every cycle, or is a constant. |
-| `PROPERTY_CONSTANT` / `PROPERTY_DUPLICATE` | warning | A property field is constant, or two properties are identical. |
+| `PROPERTY_CONSTANT` / `PROPERTY_DUPLICATE` | warning | A property field is constant, or two properties check the same thing (same clock, reset, timing and an equivalent condition). |
 | `COVERAGE_NONE` / `COVERAGE_NO_COVER` | warning | Covers are missing. |
 | `BOUNDED_ONLY` | info | No assertion is proven by induction. |
 
@@ -589,7 +679,7 @@ engine counts as `CHANGED`.
 | `doctor [--design F] [--backend NAME]` | Toolchain and backend availability |
 | `init --top T --spec S --rtl R [--define M] [--source F] [--allow-blackboxes] [--frontend yosys] [--project DIR] [--out-dir DIR]` | Create `design.json`, `tools.json`, `.gitignore` and the analysis scaffold. Exit 4 (`RTL_NOT_READABLE`) when the RTL cannot be elaborated or has modules with no RTL |
 | `analyze --design F` | Validate the analysis, build the targets, write the reports |
-| `analyze --design F --run [--jobs N] [--target ID] [--property ID] [--backend B]` | Pre-review run (preview, never signoff). Targets run concurrently; one line per finished property; `--target` / `--property` re-run only those, the rest keep their last results. Exit status reflects validation only |
+| `analyze --design F --run [--jobs N] [--target ID] [--property ID] [--backend B]` | Pre-review run (preview, never signoff). Targets run concurrently; one line per finished property; `--target` / `--property` re-run only those, the rest keep their last results (with `--property`, only results of the same backend build: after a tool upgrade the others are dropped with a warning, so re-run the whole target). Exit status reflects validation only |
 | `analyze --design F --refresh-inventory` | Re-read spec and RTL into `spec_points.md` / `rtl_modules.json`; the analysis is kept |
 | `analyze --design F --scaffold [--force]` | Rewrite the skeleton (`--force` discards the analysis) |
 | `mutate --design F [--target ID] [--max-mutants N] [--timeout S]` | SVA strength by mutation (needs current results) |

@@ -162,6 +162,9 @@ def normalize_text(text: str) -> str:
     never matches ``o valid``.
     """
     s = str(text or "")
+    # CommonMark backslash escapes (pandoc writes `\[`, `\_`, `\*`, `\|`): compare the
+    # rendered text, so a quote copied with or without the backslashes matches.
+    s = re.sub(r"\\([!-/:-@\[-`{-~])", r"\1", s)
     s = s.replace("\u2019", "'").replace("\u2018", "'")
     s = s.replace("\u201c", '"').replace("\u201d", '"')
     s = s.replace("\u2013", "-").replace("\u2014", "-")

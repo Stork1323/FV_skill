@@ -17,7 +17,6 @@ verification engineer can act without re-reading the contract.
 
 from __future__ import annotations
 
-import json
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -157,6 +156,10 @@ def review(manifest: dict[str, Any], results: dict[str, Any] | None = None,
                 "hand it to the RTL owner. Never weaken the assertion to hide it.", p)
         elif act_status == "WITNESSED" or act_status == "UNCONDITIONAL":
             pass
+        elif run.get("status") in ("ERROR", "TIMEOUT") or act.get("witness_status") in ("ERROR", "TIMEOUT"):
+            # The tool did not finish the check or its witness: the run status already
+            # says so. Reporting it as an unreached trigger/guard would blame the SVA.
+            pass
         elif kind in ("next", "response", "stability") and trigger:
             add("TRIGGER_UNCOVERED", "warning", "coverage",
                 f"{p.get('id')} asserts a trigger but no witness shows the trigger is reached"
@@ -180,19 +183,16 @@ def review(manifest: dict[str, Any], results: dict[str, Any] | None = None,
                 f"{p.get('id')} asserts a constant and can never constrain the RTL.",
                 "Remove the property or formalize the actual requirement.", p)
 
-    signatures: dict[str, str] = {}
-    for p in props:
-        sig = json.dumps({k: p.get(k) for k in
-                          ("role", "kind", "req", "trigger", "expr", "response",
-                           "signal", "when", "min_delay", "max_delay", "cycles")},
-                         sort_keys=True)
-        if sig in signatures:
-            add("PROPERTY_DUPLICATE", "warning", "sva",
-                f"{p.get('id')} is identical to {signatures[sig]}.",
-                "Keep one property, or make both cite distinct requirements and "
-                "different expressions.", p)
-        else:
-            signatures[sig] = str(p.get("id"))
+    from fv_equiv import duplicates
+    design = contract.get("design") or {}
+    ports = {str(q.get("name")): q for q in interface.get("ports") or [] if isinstance(q, dict)}
+    for p, first in duplicates([p for p in props if not p.get("auto")], ports,
+                               (design.get("clock") or {}).get("signal"),
+                               (design.get("reset") or {}).get("signal")):
+        add("PROPERTY_DUPLICATE", "warning", "sva",
+            f"{p.get('id')} checks the same as {first.get('id')} (same clock, reset, timing "
+            "and an equivalent condition).",
+            "Keep one property and cite it from both spec points (analysis `covered_by`).", p)
 
     if asserts and not any(run_props.get(str(p.get("id")), {}).get("status") == "PROVEN"
                            for p in asserts):

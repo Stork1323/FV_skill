@@ -169,6 +169,7 @@ ports        whole signal, one index: bus[i], or a 1-D part-select: bus[7:4]
 constants    decimal, sized literals (4'd15, 8'hFF), '0, '1
 parameters   allowed; the renderer substitutes the resolved integer
 operators    ! ~ & | ^ && || == != === !== < <= > >= << >> + - * / % ?:
+             (no `inside`/`dist`/`matches`: write `(x == 2'd0) || (x == 2'd1)`)
 functions    prev(x)  rose(x)  fell(x)  stable(x)  onehot(x)  onehot0(x)
 ```
 
@@ -212,6 +213,19 @@ If `trigger` at edge *t*, then `expr` at *t+1*. Write the next value against
 Use for registers with a described next-state function. Do not use `next` for
 combinational outputs that change in the same cycle: use `always` with `when`.
 
+`next` checks `expr` one edge **after** the trigger, when free inputs may already
+have changed the outputs. If the trigger describes the cycle in which `expr`
+must hold, use `always` with `when` instead. Two common cases:
+
+* the cycle reset is released ("after reset, the first fetch is at the boot
+  address", "mtvec reads its reset value"):
+  `{"kind": "always", "when": "!prev(i_rst_n) && i_rst_n", "expr": "...", "disable_reset": false}`.
+  `disable_reset: false` is required: otherwise history is sampled only out of
+  reset and `!prev(i_rst_n)` never holds (`PROP_RESET_HISTORY`);
+* a read checked against the previous read (`o_rdata == prev(o_rdata) + 1`
+  while the same address is read in both cycles): the read conditions go in
+  `when`, not in a `next` trigger, or the check lands on the cycle after.
+
 ### `response` — bounded response
 
 If `trigger` at *t*, `response` holds at some cycle in `[t+min_delay,
@@ -237,11 +251,16 @@ After `trigger`, `signal` keeps its value for `cycles` consecutive edges.
 ```json
 {"kind": "stability", "role": "assert",
  "trigger": "o_valid && !o_ready",
- "signal": "o_data", "cycles": 2}
+ "signal": "o_data", "cycles": 1}
 ```
 
-Use for "valid/data must remain stable until accepted". `cycles: 1` means the
-value at the next edge equals the value at the trigger edge.
+`cycles: 1` means the value at the next edge equals the value at the trigger
+edge. With the stall as the trigger, this is "data must remain stable until
+accepted": it re-arms on every stall cycle, so it covers a stall of any length
+and includes the accepting edge. Add a `next` property for `o_valid` itself.
+Do not use `cycles: N` for "until accepted": it fails a transfer accepted
+sooner, whose data may legally change right after. Use `cycles: N` only when the
+spec fixes the hold time.
 
 ### `reset_value` — reset invariant
 
@@ -363,10 +382,12 @@ observable.
 * A property whose `req` is not in the bundle, or a requirement without a
   disposition (`REQ_MISSING`).
 * A quote that is not found in the spec (`EVIDENCE_QUOTE`).
-* An unknown signal, or a history function on a non-port (`EXPR_SIGNAL`). An
-  internal design signal outside history functions is accepted with warning
-  `EXPR_INTERNAL_SIGNAL`.
+* A history function on a non-port (`EXPR_SIGNAL`), or any other name that is
+  not a port, parameter or model of the target (`EXPR_INTERNAL_SIGNAL`).
+* `inside`, `dist` or `matches` (`EXPR_OPERATOR`): spell the set out with `==`.
 * `prev(rose(x))` / nested history (`EXPR_NESTED`); history in `reset_value`.
+* `prev`/`rose`/`fell` of the reset without `disable_reset: false`
+  (`PROP_RESET_HISTORY`): a "first cycle after reset release" check needs it.
 * X/Z literals, raw `|->`, `##`, `$past`, repetition.
 * `formalized` with no assert/cover property (`REQ_NO_PROP`);
   `assumption` with no assume (`REQ_NO_ASSUME`); `not_formalizable` /

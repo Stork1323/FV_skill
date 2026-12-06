@@ -23,7 +23,10 @@ initial-state construct (no ``initial`` blocks or declaration initialisers), so
 a reset sequence cannot be imposed on frame 0.  The adapter therefore:
 
 * adds one *monotonic reset* assumption per reset (once released, a reset stays
-  released -- the same environment the SymbiYosys/Yosys harnesses use);
+  released).  This is the SymbiYosys/Yosys ``reset_plan: initial_only``
+  environment; their default ``free`` plan (reset may return later) is narrowed,
+  and each result notes it, because a reset re-asserted in mid-operation is not
+  explored here;
 * checks assertions from the second sample (``$past(1'b1)`` history guard), so
   an unbounded ``PROVEN`` holds for every trace of the reference harness
   (sound over-approximation);
@@ -44,6 +47,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -52,13 +56,17 @@ from typing import Any
 from fv_common import FvError, eprint, rel_to, sanitize, write_text
 
 PROFILE_P0 = "Q3A-P0-R0.9.1"
+PROFILE_P0_R010 = "Q3A-P0-R0.10"     # adds integral size casts (`W'(x)`, `$bits(x)'(y)`)
 PROFILE_SAMPLED = "Q3A-SAMPLED-VALUE-DEVELOPMENT"
 PROFILE_EVENT = "Q3A-FREE-EVENT-MASK-SYNTHESIS-DEVELOPMENT"
 PROFILE_FEATURE = {
     PROFILE_SAMPLED: "Q3A_ENABLE_DEVELOPMENT_SAMPLED_VALUES",
     PROFILE_EVENT: "Q3A_ENABLE_DEVELOPMENT_EVENT_MASK",
 }
-PROVE_FAMILY = {PROFILE_P0: "prove", PROFILE_SAMPLED: "prove", PROFILE_EVENT: "events"}
+PROVE_FAMILY = {PROFILE_P0: "prove", PROFILE_P0_R010: "prove", PROFILE_SAMPLED: "prove",
+                PROFILE_EVENT: "events"}
+# An integral size cast: `8'(x)`, `W'(x)`, `$bits(x)'(y)`; not `'{...}` or `signed'(x)`.
+SIZE_CAST_RE = re.compile(r"(?:\b\d+|\b(?!signed\b|unsigned\b)[A-Za-z_][A-Za-z0-9_$]*|\))\s*'\s*\(")
 
 PDR_MAX_DEPTH_LIMIT = 128
 BMC_FRAMES_LIMIT = 10000
@@ -127,14 +135,19 @@ def resolve_executable(cfg: dict[str, Any] | None = None) -> str:
 
 
 def default_memory_mib(cfg: dict[str, Any]) -> int:
-    """Event-command memory budget: tools.json memory_mib, else 60% of RAM (max 8 GiB)."""
+    """Memory budget of one q3aformal run.
+
+    tools.json ``memory_mib`` (per run), else 60% of RAM shared by the runs that
+    execute at the same time (``parallel_jobs``, set by the runner), at most 8 GiB.
+    """
     if cfg.get("memory_mib"):
         return max(64, min(65536, int(cfg["memory_mib"])))
     try:
         ram = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") // (1024 * 1024)
     except (ValueError, OSError, AttributeError):
         ram = 4096
-    return max(1024, min(8192, int(ram * 0.6)))
+    jobs = max(1, int(cfg.get("parallel_jobs") or 1))
+    return max(1024, min(8192, int(ram * 0.6 / jobs)))
 
 
 def available() -> bool:
@@ -172,26 +185,99 @@ def tool_version(exe: str) -> dict[str, Any]:
 
 # -- process execution --------------------------------------------------------------------------
 
-def _exec(argv: list[str], cwd: Path, timeout_s: float) -> dict[str, Any]:
-    """Run with stdout and stderr kept apart (stdout carries the JSON result)."""
-    started = time.time()
-    argv = [str(a) for a in argv]
+def hard_memory_mib(memory_mib: int) -> int:
+    """Adapter-side kill limit for a run given ``--memory-mib``: 25% plus 512 MiB above it."""
+    return int(memory_mib * 1.25) + 512
+
+
+def _group_rss_kb(pgid: int) -> int:
+    """Resident memory (KiB) of every process in a process group; 0 if unknown."""
     try:
-        proc = subprocess.run(argv, cwd=str(cwd), text=True, stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE, timeout=max(1.0, float(timeout_s)))
-        return {"argv": argv, "returncode": proc.returncode, "stdout": proc.stdout or "",
-                "stderr": proc.stderr or "", "timed_out": False,
-                "elapsed_s": round(time.time() - started, 3)}
-    except subprocess.TimeoutExpired as exc:
-        def _s(v: Any) -> str:
-            return v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "")
-        return {"argv": argv, "returncode": None, "stdout": _s(exc.stdout),
-                "stderr": _s(exc.stderr), "timed_out": True,
-                "elapsed_s": round(time.time() - started, 3)}
+        out = subprocess.run(["ps", "-A", "-o", "pgid=,rss="], capture_output=True, text=True,
+                             timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    total = 0
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] == str(pgid) and parts[1].isdigit():
+            total += int(parts[1])
+    return total
+
+
+def _exec(argv: list[str], cwd: Path, timeout_s: float,
+          memory_limit_mib: int | None = None) -> dict[str, Any]:
+    """Run with stdout and stderr kept apart (stdout carries the JSON result).
+
+    The tool runs in its own process group. On timeout the whole group is killed:
+    `subprocess.run` kills only the direct child and then waits for the pipes, which a
+    surviving solver process keeps open, so the budget could be overrun many times.
+    Budgets use `time.monotonic()`, which does not advance while the host sleeps.
+
+    With ``memory_limit_mib`` the group's resident memory is sampled every second and the
+    group is killed above the limit: q3aformal does not honour ``--memory-mib`` in every
+    phase, and one run has filled RAM and swap of the host (campaign issue P4).
+    """
+    started = time.monotonic()
+    argv = [str(a) for a in argv]
+
+    def _s(v: Any) -> str:
+        return v.decode("utf-8", "replace") if isinstance(v, bytes) else (v or "")
+
+    try:
+        proc = subprocess.Popen(argv, cwd=str(cwd), text=True, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, start_new_session=True)
     except OSError as exc:
         return {"argv": argv, "returncode": None, "stdout": "", "stderr": str(exc),
                 "timed_out": False, "exec_error": str(exc),
-                "elapsed_s": round(time.time() - started, 3)}
+                "elapsed_s": round(time.monotonic() - started, 3)}
+    deadline = started + max(1.0, float(timeout_s))
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            try:
+                if left <= 0:
+                    raise subprocess.TimeoutExpired(argv, timeout_s)
+                out, err = proc.communicate(timeout=min(1.0, left) if memory_limit_mib else left)
+                return {"argv": argv, "returncode": proc.returncode, "stdout": out or "",
+                        "stderr": err or "", "timed_out": False,
+                        "elapsed_s": round(time.monotonic() - started, 3)}
+            except subprocess.TimeoutExpired:
+                if time.monotonic() >= deadline or not memory_limit_mib:
+                    raise
+                rss_mib = _group_rss_kb(proc.pid) // 1024
+                if rss_mib > memory_limit_mib:
+                    _kill_group(proc)
+                    try:
+                        out, err = proc.communicate(timeout=10)
+                    except subprocess.TimeoutExpired as exc:
+                        out, err = _s(exc.stdout), _s(exc.stderr)
+                    return {"argv": argv, "returncode": None, "stdout": _s(out), "stderr": _s(err),
+                            "timed_out": False, "memory_exceeded_mib": rss_mib,
+                            "memory_limit_mib": memory_limit_mib,
+                            "elapsed_s": round(time.monotonic() - started, 3)}
+    except subprocess.TimeoutExpired:
+        _kill_group(proc)
+        try:
+            out, err = proc.communicate(timeout=10)
+        except subprocess.TimeoutExpired as exc:
+            out, err = _s(exc.stdout), _s(exc.stderr)
+        return {"argv": argv, "returncode": None, "stdout": _s(out),
+                "stderr": _s(err), "timed_out": True,
+                "elapsed_s": round(time.monotonic() - started, 3)}
+    except BaseException:
+        _kill_group(proc)
+        raise
+
+
+def _kill_group(proc: "subprocess.Popen[str]") -> None:
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except (OSError, AttributeError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
 
 
 def parse_result_json(stdout: str) -> tuple[dict[str, Any] | None, str]:
@@ -216,6 +302,10 @@ def classify(res: dict[str, Any]) -> tuple[str, dict[str, Any], str]:
     """(status, json, error) for a JSON-producing command, with consistency checks."""
     if res.get("timed_out"):
         return "TIMEOUT", {}, "process killed after the adapter timeout"
+    if res.get("memory_exceeded_mib"):
+        return "RESOURCE_LIMIT", {}, (f"process killed by the adapter at {res['memory_exceeded_mib']} MiB "
+                                      f"resident (limit {res.get('memory_limit_mib')} MiB): q3aformal did "
+                                      "not keep to its --memory-mib budget")
     if res.get("exec_error"):
         return "ERROR", {}, f"could not execute q3aformal: {res['exec_error']}"
     obj, err = parse_result_json(res.get("stdout") or "")
@@ -684,14 +774,30 @@ def _clock_signals(design: dict[str, Any]) -> list[str]:
     return out
 
 
+def clock_edges(entries: list[dict[str, Any]] | None) -> dict[str, str]:
+    """Clock signal -> sampling edge for generated reset helpers.
+
+    A signal listed with both edges (``clk`` and ``clk@negedge``) keeps
+    ``posedge``: the reset rules only need one edge of that signal, and q3a
+    builds before 30c83ebb reject properties clocked on a falling edge.
+    """
+    out: dict[str, str] = {}
+    for c in entries or []:
+        sig = str(c.get("signal") or c.get("name") or "")
+        if sig and out.get(sig) != "posedge":
+            out[sig] = str(c.get("edge") or "posedge")
+    return out
+
+
 def reset_specs(harness: dict[str, Any], prop: dict[str, Any]) -> list[dict[str, Any]]:
     """Resets with their own clock, cycles and release_after (as signal names)."""
     design = harness.get("design") or {}
     inputs = {p["name"] for p in _ports(harness) if p.get("direction") == "input"}
     clock_by_name = {str(c.get("name")): str(c.get("signal") or c.get("name"))
                      for c in (design.get("clock_entries") or design.get("clocks") or []) if c.get("name")}
-    edge_by_clock = {str(c.get("signal") or c.get("name")): str(c.get("edge") or "posedge")
-                     for c in (design.get("clock_entries") or design.get("clocks") or [])}
+    edge_by_clock = clock_edges(design.get("clock_entries") or design.get("clocks"))
+    edge_by_name = {str(c.get("name")): str(c.get("edge") or "posedge")
+                    for c in (design.get("clock_entries") or design.get("clocks") or []) if c.get("name")}
     default_clock = str((design.get("clock") or {}).get("signal") or "")
     default_cycles = int(design.get("reset_cycles") or (design.get("reset") or {}).get("cycles") or 2)
     by_name = {str(r.get("name")): r for r in design.get("resets") or [] if r.get("name")}
@@ -714,13 +820,14 @@ def reset_specs(harness: dict[str, Any], prop: dict[str, Any]) -> list[dict[str,
         if not sig or sig not in inputs or any(o["signal"] == sig for o in out):
             continue
         active = "high" if str(r.get("active") or "low").lower() in ("high", "1", "true") else "low"
-        clk = str(r.get("clock_signal") or r.get("clock") or "")
-        clk = clock_by_name.get(clk, clk) or default_clock
+        clk_ref = str(r.get("clock_signal") or r.get("clock") or "")
+        clk = clock_by_name.get(clk_ref, clk_ref) or default_clock
         after = r.get("release_after") or []
         after = [after] if isinstance(after, str) else list(after)
         out.append({"name": str(r.get("name") or sig), "signal": sig, "active": active,
                     "cycles": max(1, int(r.get("cycles") or default_cycles)),
-                    "clock": clk, "edge": str(r.get("clock_edge") or edge_by_clock.get(clk, "posedge")),
+                    "clock": clk, "edge": str(r.get("clock_edge") or edge_by_name.get(clk_ref)
+                                or edge_by_clock.get(clk, "posedge")),
                     "kind": str(r.get("kind") or ""),
                     "release_after": [sig_by_name.get(str(a), str(a)) for a in after]})
     signals = {o["signal"] for o in out}
@@ -756,8 +863,55 @@ def _inactive_expr(r: dict[str, Any]) -> str:
     return f"(!{r['signal']})" if r["active"] == "high" else f"({r['signal']})"
 
 
+_ENUM_TYPEDEF_RE = re.compile(r"\btypedef\s+enum\b[^{;]*\{[^}]*\}\s*([A-Za-z_][A-Za-z0-9_$]*)\s*;")
+_PACKAGE_RE = re.compile(r"\bpackage\s+(?:automatic\s+|static\s+)?([A-Za-z_][A-Za-z0-9_$]*)\s*;(.*?)\bendpackage\b",
+                         re.S)
+
+
+def enum_port_casts(dut_text: str, top: str) -> dict[str, str]:
+    """Input ports of ``top`` declared with a package enum type -> the qualified type.
+
+    SystemVerilog accepts only a value of the same enum type (or a cast) on an enum port,
+    and q3aformal enforces it ("enum input port ... requires an actual of the same enum
+    type"), so the generated wrapper, whose ports are plain ``logic``, connects these
+    ports through a cast. Enum types declared inside the DUT module cannot be named from
+    the wrapper and are left as they are.
+    """
+    clean = _blank_comments(dut_text)
+    in_pkg: dict[str, str] = {}
+    for m in _PACKAGE_RE.finditer(clean):
+        for t in _ENUM_TYPEDEF_RE.findall(m.group(2)):
+            in_pkg.setdefault(t, f"{m.group(1)}::{t}")
+    if not in_pkg:
+        return {}
+    m = re.search(r"\bmodule\s+(?:automatic\s+|static\s+)?" + re.escape(top) + r"\b", clean)
+    if not m:
+        return {}
+    # The ANSI header ends at the first ';' after the port list's closing parenthesis.
+    i, depth, seen = m.end(), 0, False
+    while i < len(clean):
+        ch = clean[i]
+        if ch == "(":
+            depth, seen = depth + 1, True
+        elif ch == ")":
+            depth -= 1
+        elif ch == ";" and depth == 0 and seen:
+            break
+        i += 1
+    header = clean[m.end():i]
+    out: dict[str, str] = {}
+    decl = re.compile(r"\binput\s+(?:var\s+|wire\s+)?(?:([A-Za-z_][A-Za-z0-9_$]*)::)?([A-Za-z_][A-Za-z0-9_$]*)"
+                      r"\s*((?:\[[^\]]*\]\s*)*)([A-Za-z_][A-Za-z0-9_$]*)")
+    for d in decl.finditer(header):
+        pkg, typ, _dims, name = d.groups()
+        if typ in in_pkg and (pkg is None or in_pkg[typ].startswith(pkg + "::")):
+            out[name] = in_pkg[typ]
+    return out
+
+
 def choose_profile(cfg: dict[str, Any], dut_text: str, checker_text: str,
-                   design: dict[str, Any], version: dict[str, Any]) -> tuple[str, list[str]]:
+                   design: dict[str, Any], version: dict[str, Any],
+                   wrapper_casts: bool = False) -> tuple[str, list[str]]:
     clean_dut = _blank_comments(dut_text)
     clean_chk = _blank_comments(checker_text)
     event_reasons: list[str] = []
@@ -795,6 +949,19 @@ def choose_profile(cfg: dict[str, Any], dut_text: str, checker_text: str,
     else:
         chosen, reasons = (configured if configured in PROVE_FAMILY else PROFILE_P0), \
             ["single-clock synchronous design; baseline profile"]
+    casts = SIZE_CAST_RE.search(clean_dut + "\n" + clean_chk)
+    if cfg.get("profile_auto") is not False and (casts or wrapper_casts):
+        # Q3A-P0-R0.9.1 and the sampled-value profile reject integral size casts
+        # ("integral size casts require Q3A-P0-R0.10 or a supporting development profile");
+        # R0.10 and the event-mask profile accept them.
+        why = ("integral size casts in RTL" if casts else
+               "enum casts on the generated wrapper's connections to enum-typed ports")
+        if chosen == PROFILE_P0:
+            chosen, reasons = PROFILE_P0_R010, reasons + [f"{why} (needs R0.10)"]
+        elif chosen == PROFILE_SAMPLED:
+            chosen, reasons = PROFILE_EVENT, reasons + [
+                f"{why}: the sampled-value profile rejects them, the "
+                "event-mask profile supports both"]
     if chosen not in PROVE_FAMILY:
         raise Q3AConstructError(f"UNSUPPORTED_CONSTRUCT: profile {chosen!r} is not supported by the adapter")
     feature = PROFILE_FEATURE.get(chosen)
@@ -830,7 +997,8 @@ def _param_override(design: dict[str, Any]) -> str:
 
 
 def wrapper_text(harness: dict[str, Any], checker_ports: list[str],
-                 extra_inputs: list[str] | None = None, oracle_inputs: list[str] | None = None) -> str:
+                 extra_inputs: list[str] | None = None, oracle_inputs: list[str] | None = None,
+                 casts: dict[str, str] | None = None) -> str:
     design = harness.get("design") or {}
     ports = _ports(harness)
     for p in ports:
@@ -857,7 +1025,10 @@ def wrapper_text(harness: dict[str, Any], checker_ports: list[str],
     lines.append(");")
     for p in outs:
         lines.append("  " + _decl(p, None) + ";")
-    conns = ", ".join(f".{p['name']}({p['name']})" for p in ports)
+    casts = casts or {}
+    conns = ", ".join(f".{p['name']}({casts[p['name']]}'({p['name']}))"
+                      if p.get("direction") == "input" and p["name"] in casts
+                      else f".{p['name']}({p['name']})" for p in ports)
     lines.append(f"  {design['top']}{_param_override(design)} {DUT_INST} ({conns});")
     cconns = ", ".join(f".{n}({n})" for n in list(checker_ports) + list(extra_inputs or []))
     lines.append(f"  {CHECKER_MODULE} {CHK_INST} ({cconns});")
@@ -875,6 +1046,31 @@ def _after(disable: str | None, expr: str) -> str:
     if is_sequence(expr):
         return f"({' && '.join(conds)}) ##0 ({expr})" if conds else f"({expr})"
     return "(" + " && ".join(conds + [f"({expr})"]) + ")"
+
+
+_SEQ_DELAY = re.compile(r"##\s*(?:\[\s*(\d+)\s*:\s*(\d+|\$)\s*\]|(\d+))")
+_SEQ_REPEAT = re.compile(r"\[\s*(?:\*|=|->)\s*(\d+)\s*(?::\s*(\d+|\$)\s*)?\]")
+
+
+def seq_span(expr: str) -> int | None:
+    """Upper bound of the sample offset spanned by a sequence (0 for a boolean).
+
+    Every delay and repetition is added, so ``or``/``and`` branches are over-counted;
+    the result is a safe bound for the tool's final-offset limit. ``None`` when a
+    delay or repetition is unbounded (``$``).
+    """
+    span = 0
+    for m in _SEQ_DELAY.finditer(expr):
+        hi = m.group(2) or m.group(3)
+        if hi == "$":
+            return None
+        span += int(hi)
+    for m in _SEQ_REPEAT.finditer(expr):
+        hi = m.group(2) or m.group(1)
+        if hi == "$":
+            return None
+        span += max(0, int(hi) - 1)
+    return span
 
 
 def toggle_name(clock_sig: str) -> str:
@@ -969,8 +1165,7 @@ def build_helpers(target: dict[str, Any], resets: list[dict[str, Any]], n_cycles
         # Sample the monotonic-reset rules on every clock: a domain whose own
         # clock stops would otherwise leave its reset unconstrained while other
         # domains keep running.
-        edges = {str(c.get("signal") or c.get("name")): str(c.get("edge") or "posedge")
-                 for c in design.get("clocks") or []}
+        edges = clock_edges(design.get("clocks"))
         clocks: list[str] = []
         for c in [r.get("clock") for r in resets] + ([] if not pulse_guard else _clock_signals(design)) \
                 + [clock_parts(clock)[1]] + ([clock_parts(xdom["dst_clock"])[1]] if xdom else []):
@@ -998,8 +1193,9 @@ def build_helpers(target: dict[str, Any], resets: list[dict[str, Any]], n_cycles
             sig = r["signal"]
             if not pulse_guard:
                 c = r.get("clock") or clocks[0]
+                e = (r.get("edge") if r.get("clock") else None) or edges.get(c, "posedge")
                 helpers[f"fv_q3a_rst_mono_{i}"] = _item_text(
-                    f"fv_q3a_rst_mono_{i}", "assume", f"{edges.get(c, 'posedge')} {c}", None,
+                    f"fv_q3a_rst_mono_{i}", "assume", f"{e} {c}", None,
                     f"$past({_inactive_expr(r)}) |-> {_inactive_expr(r)}")
                 continue
             # Event-mask: resets may change on global steps without any clock edge,
@@ -1010,7 +1206,7 @@ def build_helpers(target: dict[str, Any], resets: list[dict[str, Any]], n_cycles
             # every clock.  Unconstrained initial values only remove traces whose
             # twins with L_i = P_i = 0 remain.
             c0 = r.get("clock") or clocks[0]
-            e0 = edges.get(c0, "posedge")
+            e0 = (r.get("edge") if r.get("clock") else None) or edges.get(c0, "posedge")
             rel_ev, rel_cond = (f"negedge {sig}", f"!{sig}") if r["active"] == "high" else (f"posedge {sig}", sig)
             act_ev, act_cond = (f"posedge {sig}", sig) if r["active"] == "high" else (f"negedge {sig}", f"!{sig}")
             lf, pf = f"fv_q3a_rl_{i}", f"fv_q3a_ra_{i}"
@@ -1094,10 +1290,9 @@ def build_helpers(target: dict[str, Any], resets: list[dict[str, Any]], n_cycles
                                          rooted(ONE, check_clock))
     items["fv_q3a_env"] = _item_text("fv_q3a_env", "cover", check_clock, None, "1'b1")
     # Toggle flops for the per-domain reset prefix (declared only where used).
-    edges = {str(c.get("signal") or c.get("name")): str(c.get("edge") or "posedge")
-             for c in design.get("clocks") or []}
+    edges = clock_edges(design.get("clocks"))
     toggles = {r["clock"]: f"  logic {toggle_name(r['clock'])};\n"
-                           f"  always_ff @({edges.get(r['clock'], 'posedge')} {r['clock']}) "
+                           f"  always_ff @({r.get('edge') or edges.get(r['clock'], 'posedge')} {r['clock']}) "
                            f"{toggle_name(r['clock'])} <= !{toggle_name(r['clock'])};"
                for r in resets if r.get("clock")}
     return {"clock": clock, "disable": disable, "body": body, "antecedent": ante, "op": op,
@@ -1222,19 +1417,25 @@ def write_vcd(path: Path, window: dict[str, Any], clocks: list[str]) -> list[str
     def fmt(width: int, bits: str, ident: str) -> str:
         return f"{bits}{ident}" if width == 1 else f"b{bits} {ident}"
 
+    # Frame t's values are set at #2t with the clocks low, and a clock that ticks in
+    # frame t rises at #2t+1: like a simulator dump, the value sampled at an edge is
+    # the one just before it, so the last frame (the failing or covering sample) has
+    # its own edge and shows in cycle tables.
     last: dict[str, str] = {}
     for t in range(frames):
         lines.append(f"#{2 * t}")
-        for c, ticks in clock_series:
-            lines.append(fmt(1, "1" if ticks[t] == "1" else "0", ids[c]))
+        for c, _ticks in clock_series:
+            lines.append(fmt(1, "0", ids[c]))
         for name, width, vals in data:
             if last.get(name) != vals[t]:
                 lines.append(fmt(width, vals[t], ids[name]))
                 last[name] = vals[t]
         lines.append(f"#{2 * t + 1}")
-        for c, _ticks in clock_series:
-            lines.append(fmt(1, "0", ids[c]))
+        for c, ticks in clock_series:
+            lines.append(fmt(1, "1" if ticks[t] == "1" else "0", ids[c]))
     lines.append(f"#{2 * frames}")
+    for c, _ticks in clock_series:
+        lines.append(fmt(1, "0", ids[c]))
     write_text(path, "\n".join(lines) + "\n")
     return [n for n, _w in allnames]
 
@@ -1259,7 +1460,7 @@ class _Run:
             self.mode = "assert"
         self.depth = max(1, int(depth or prop.get("depth") or formal.get("depth") or 12))
         self.timeout_s = max(1, int(timeout_s or formal.get("timeout_s") or cfg.get("timeout_s") or 300))
-        self.started = time.time()
+        self.started = time.monotonic()
         self.deadline = self.started + self.timeout_s
         want = formal.get("induction", True) if induction is None else induction
         self.engine = str(cfg.get("engine") or "pdr").lower()
@@ -1274,11 +1475,12 @@ class _Run:
         self.phases: list[dict[str, Any]] = []
         self.notes: list[str] = []
         self.staged: dict[str, str] = {}
+        self.line_maps: dict[str, list[dict[str, Any]]] = {}   # generated context file -> line map
         self.n_phase = 0
 
     # -- helpers
     def remaining(self) -> float:
-        return self.deadline - time.time()
+        return self.deadline - time.monotonic()
 
     def log(self, msg: str) -> None:
         if not self.quiet:
@@ -1287,6 +1489,10 @@ class _Run:
     def map_paths(self, text: str) -> str:
         for staged, orig in self.staged.items():
             text = text.replace(staged, orig)
+        if self.line_maps:
+            from fv_context import map_lines
+            for path, lmap in self.line_maps.items():
+                text = map_lines(text, path, lmap)
         return text
 
     def diagnostics(self, obj: dict[str, Any], stderr: str) -> list[str]:
@@ -1333,6 +1539,16 @@ class _Run:
             shutil.copy2(path, sub / name)
             rel = f"src/{name}"
             self.staged[rel] = rel_to(self.root, path)
+            cjson = path.parent / "context.json"
+            if path.name.startswith("fv_ctx_") and cjson.is_file():
+                # A target checked inside its parent: map lines of the generated copy of
+                # the parent back to the user's source in every diagnostic.
+                try:
+                    lmap = json.loads(cjson.read_text(encoding="utf-8")).get("line_map") or []
+                except (OSError, ValueError):
+                    lmap = []
+                if lmap:
+                    self.line_maps[self.staged[rel]] = lmap
             return rel
 
         dut_paths: list[Path] = []
@@ -1440,7 +1656,9 @@ class _Run:
             else:
                 raise FvError(f"internal: phase kind {kind} is not available for {self.profile}")
         self.log(f"q3aformal {name} ({rec['engine']}, {self.profile})")
-        res = _exec(argv, self.build_root / "work", remaining + 20)
+        res = _exec(argv, self.build_root / "work", remaining + 20,
+                    memory_limit_mib=hard_memory_mib(int(getattr(self, "memory_mib", 0)
+                                                         or default_memory_mib(self.cfg))))
         status, obj, err = classify(res)
         rec.update({
             "argv": res["argv"], "returncode": res.get("returncode"), "timed_out": res.get("timed_out"),
@@ -1497,7 +1715,9 @@ class _Run:
         else:
             argv = [self.exe, "dev-verify-event-proof", rec["manifest"], "--property",
                     rec["property_name"], "--evidence-dir", ev]
-        res = _exec(argv, self.build_root / "work", max(30.0, self.remaining() + 20))
+        res = _exec(argv, self.build_root / "work", max(30.0, self.remaining() + 20),
+                    memory_limit_mib=hard_memory_mib(int(getattr(self, "memory_mib", 0)
+                                                         or default_memory_mib(self.cfg))))
         self.n_phase += 1
         log = self.logs_dir / f"{self.file_san}.{self.n_phase:02d}_verify_proof.q3a.log"
         write_text(log, "$ " + " ".join(res["argv"]) + f"\n# exit {res.get('returncode')}\n# --- stdout\n"
@@ -1649,16 +1869,44 @@ class _Run:
             return "ERROR", f"{st}: " + ("; ".join(rec.get("diagnostics") or [])[:600] or rec.get("error") or st)
         return "ERROR", rec.get("error") or f"q3aformal {rec.get('phase')} reported {st}"
 
+    def bounded_first_budget(self) -> float:
+        """Seconds for the bounded witness search that runs before PDR (0: off).
+
+        tools.json ``cover_bounded_first_s`` (default 30) caps it; it never takes more than
+        15 % of what is left, so a bounded check that stalls (event-mask capacity, P3)
+        leaves PDR most of the budget."""
+        try:
+            cap = float(self.cfg.get("cover_bounded_first_s", 30))
+        except (TypeError, ValueError):
+            cap = 30.0
+        if cap <= 0:
+            return 0.0
+        return max(5.0, min(cap, 0.15 * self.remaining()))
+
     def reach(self, label: str, name: str, bounded_ok: bool = True) -> dict[str, Any]:
         """Cover search; returns phase record with normalised 'reach' key."""
         if self.engine == "bmc":
             rec = self.phase(name, "bounded", label)
         else:
-            rec = self.phase(name, "proof", label)
-            if rec["status"] in INCONCLUSIVE and bounded_ok and self.remaining() > 1:
-                rec2 = self.phase(name + "_bounded", "bounded", label)
-                if rec2["status"] in {"COVERED"} | BOUNDED_NO_WITNESS:
-                    rec = rec2
+            rec = pre = None
+            first = self.bounded_first_budget() if bounded_ok else 0.0
+            if first > 0:
+                # Witnesses are usually shallow: a bounded search finds them in seconds where
+                # PDR can spend the whole budget (riscv_v2 core, PRP-F07-03: COVERED by a
+                # 16-step bounded check in 2 s, TIMEOUT after 300 s of PDR). Search on a
+                # slice of the budget first; PDR keeps the rest (deeper witness or proof of
+                # unreachability).
+                pre = self.phase(name + "_bounded_first", "bounded", label, budget_s=first)
+                if pre["status"] == "COVERED":
+                    rec = pre
+            if rec is None:
+                rec = self.phase(name, "proof", label)
+                if rec["status"] in INCONCLUSIVE and pre is not None and pre["status"] in BOUNDED_NO_WITNESS:
+                    rec = pre       # an inconclusive PDR: the clean bound is the best answer
+                elif first <= 0 and rec["status"] in INCONCLUSIVE and bounded_ok and self.remaining() > 1:
+                    rec2 = self.phase(name + "_bounded", "bounded", label)
+                    if rec2["status"] in {"COVERED"} | BOUNDED_NO_WITNESS:
+                        rec = rec2
         st = rec["status"]
         if st == "COVERED":
             rec["reach"] = "COVERED"
@@ -1743,8 +1991,16 @@ class _Run:
         if result.get("status") != "BMC_PASS" or "fv_q3a_act" not in self.helpers["items"] \
                 or not self.helpers.get("antecedent") or self.remaining() <= 1:
             return
-        rec = self.phase("activation_within_bound", "bounded", "fv_q3a_act", frames=int(bound),
-                         budget_s=max(5.0, min(60.0, self.remaining() / 2)))
+        # The trigger must leave room for a whole attempt inside the bound: a trigger in
+        # the last `window` cycles arms an attempt the bound cuts off (weak assertion).
+        window_steps = int(self.prop.get("window") or 0) * n_clk
+        frames = int(bound) - window_steps
+        if frames <= prefix + 1:
+            # No step after the reset prefix leaves room for a whole attempt.
+            rec = {"status": "BOUNDED_COVER_MISS"}
+        else:
+            rec = self.phase("activation_within_bound", "bounded", "fv_q3a_act", frames=frames,
+                             budget_s=max(5.0, min(60.0, self.remaining() / 2)))
         detail = result.setdefault("vacuity_detail", {})
         detail["activation_within_bound"] = rec["status"]
         if rec["status"] in BOUNDED_NO_WITNESS:
@@ -1753,7 +2009,11 @@ class _Run:
             result["vacuity"] = "DETECTED"
             detail["status"] = "DETECTED"
             detail["reason"] = (f"the bounded check reached {bound} steps, but the trigger is first "
-                                f"reachable later; no checked step activated the assertion")
+                                f"reachable later; no checked step activated the assertion"
+                                if not window_steps else
+                                f"the bounded check reached {bound} steps, but no trigger occurs at "
+                                f"least {self.prop.get('window')} cycle(s) before the bound, so no "
+                                "attempt was checked to its end")
             result["error"] = ("vacuous within the bound: " + detail["reason"]
                                + "; raise the depth or the time budget")
 
@@ -1762,19 +2022,32 @@ class _Run:
         """Bounded checks of growing depth; returns (decisive or last record, deepest clean bound).
 
         Stops at the first violation; event-mask BMC cost can jump by orders of
-        magnitude between depths, so each deeper step gets at most ~25x the
-        previous step's time.
+        magnitude between depths, so each deeper step first gets at most ~25x the
+        previous step's time. When that capped attempt runs out of time, the same
+        depth is retried once with the rest of the budget (minus ``reserve``)
+        instead of returning with most of the budget unused. Event-mask BMC time is
+        not monotonic in depth either (a shallow bound can take longer than a deeper
+        one), and a clean deeper bound covers every shallower one, so an inconclusive
+        step moves on to the next depth instead of ending the ladder.
         """
         base = max(1, first or self.n_cycles)
         steps = sorted({min(top, base + d) for d in (1, 2, 4, 8)} | {top})
-        rec, reached = None, 0
+        rec, reached, prev = None, 0, None
         for k, fr in enumerate(steps):
             if self.remaining() - reserve <= 1:
                 break
             share = (self.remaining() - reserve) / (len(steps) - k)
-            if rec is not None and rec.get("elapsed_s"):
-                share = min(share, max(20.0, 25.0 * float(rec["elapsed_s"])))
+            capped = False
+            if prev is not None and prev.get("elapsed_s") and prev["status"] in ASSERT_NO_VIOLATION:
+                cap = max(20.0, 25.0 * float(prev["elapsed_s"]))
+                capped = cap < share
+                share = min(share, cap)
             cur = self.phase(f"{name}_{fr}", "bounded", label, frames=fr, budget_s=max(5.0, share))
+            if capped and cur["status"] not in FAILED and cur["status"] not in ASSERT_NO_VIOLATION \
+                    and self.remaining() - reserve > 2.0 * max(5.0, share):
+                cur = self.phase(f"{name}_{fr}_full", "bounded", label, frames=fr,
+                                 budget_s=self.remaining() - reserve)
+            prev = cur
             if cur["status"] in FAILED:
                 return cur, reached
             if cur["status"] in ASSERT_NO_VIOLATION:
@@ -1782,7 +2055,8 @@ class _Run:
                 continue
             if rec is None:
                 rec = cur
-            break
+            if cur["status"] not in INCONCLUSIVE:
+                break
         return rec, reached
 
     def run_assert(self, result: dict[str, Any]) -> None:
@@ -1940,6 +2214,14 @@ class _Run:
             if tr:
                 result["trace_vcd"] = rel_to(self.root, tr["vcd"])
                 result["counterexample"] = self.cex_rows(tr, "COVERED", "cover witness")
+                # The reset-rooted search window is wider than the target depth, so the
+                # witness may be longer than a depth-bounded backend would search.
+                result["witness_frames"] = int(tr.get("frames") or 0)
+                if result["witness_frames"] > self.depth + self.n_cycles:
+                    self.notes.append(
+                        f"cover witness is {result['witness_frames']} samples long, beyond the target "
+                        f"depth {self.depth} (+{self.n_cycles} reset): a BMC backend bounded at the "
+                        "depth reports NOT_REACHED_WITHIN_BOUND for it")
             return
         if rec["reach"] in ("UNREACHABLE", "NOT_REACHED_WITHIN_BOUND", "INCONSISTENT"):
             free = self.reach("fv_q3a_cov_free", "cover_unrestricted", bounded_ok=False)
@@ -2030,7 +2312,30 @@ class _Run:
                                 [r.get("hold", r["cycles"]) for r in self.resets] + [1])
             self.window = max(1, min(WINDOW_LIMIT, int(self.cfg.get("reset_window")
                                                        or max(32, 2 * self.depth))))
+            # PDR accepts a sequence goal only when its final sample offset is at
+            # most PDR_MAX_DEPTH_LIMIT: the reset prefix (one sample per element,
+            # joined by ##1), the ##[0:window] search and the property's own
+            # sequence span must fit together.
+            prefix_len = max([r.get("hold", r["cycles"]) for r in self.resets] or [0])
+            body_span = seq_span(split_property(target["inner"])[2]) or 0
+            room = PDR_MAX_DEPTH_LIMIT - max(0, prefix_len - 1) - body_span
+            if self.window > room:
+                self.notes.append(f"reset-rooted search window {self.window} reduced to {max(1, room)}: "
+                                  f"reset prefix {prefix_len} + sequence span {body_span} + window must "
+                                  f"not exceed the PDR offset limit {PDR_MAX_DEPTH_LIMIT}")
+                self.window = max(1, room)
+            # Q3AFORMAL runs use a monotonic reset (reset once, then never again) by
+            # default, whatever `scope.reset_plan` says: the adapter's `free` model does
+            # not yet keep the reset sequencing and disable semantics of the SBY harness.
+            # A free plan is therefore narrowed here; the note says so in every result.
+            from fv_render import reset_plan_mode
+            plan = reset_plan_mode({"reset_plan": (self.harness.get("formal") or {}).get("reset_plan")})
             reset_model = str(self.cfg.get("reset_model") or "monotonic")
+            if plan == "free" and reset_model == "monotonic" and self.resets:
+                self.notes.append(
+                    "reset plan `free` narrowed to a monotonic reset on q3aformal: a reset asserted "
+                    "again in mid-operation is not explored (covers of it end NOT_REACHED/UNREACHABLE; "
+                    "SymbiYosys explores it)")
             assumptions: list[str] = []
             for i, it in enumerate(parsed["items"]):
                 if it["role"] != "assume":
@@ -2047,8 +2352,9 @@ class _Run:
             self.helpers = build_helpers(target, self.resets, self.n_cycles, self.window, design,
                                          reset_model)
             texts = make_texts()
+            casts = enum_port_casts(dut_text, str(design.get("top") or ""))
             self.profile, reasons = choose_profile(self.cfg, dut_text, "\n".join(texts.values()),
-                                                   design, version)
+                                                   design, version, wrapper_casts=bool(casts))
             if self.profile == PROFILE_EVENT and reset_model == "monotonic" and self.resets:
                 self.helpers = build_helpers(target, self.resets, self.n_cycles, self.window, design,
                                              reset_model, pulse_guard=True)
@@ -2061,7 +2367,8 @@ class _Run:
             write_text(project / "src" / "fv_q3a_top.sv",
                        wrapper_text(self.harness, parsed["ports"], self.helpers["extra_ports"],
                                     list(self.prop.get("oracle_inputs") or [])
-                                    + list((self.harness.get("design") or {}).get("oracle_inputs") or [])))
+                                    + list((self.harness.get("design") or {}).get("oracle_inputs") or []),
+                                    casts=casts))
             requested_pdr = int(self.cfg.get("pdr_max_depth") or max(self.depth, 32))
             self.pdr_depth = max(1, min(PDR_MAX_DEPTH_LIMIT, requested_pdr))
             if requested_pdr > PDR_MAX_DEPTH_LIMIT:
@@ -2155,7 +2462,7 @@ class _Run:
             result["notes"] = self.notes
         if result.get("trace_vcd") and not any(str(r).startswith("trace_vcd:") for r in result["counterexample"]):
             result["counterexample"].insert(0, f"trace_vcd: {result['trace_vcd']}")
-        result["elapsed_s"] = round(time.time() - self.started, 3)
+        result["elapsed_s"] = round(time.monotonic() - self.started, 3)
         if result["status"] in ("ERROR", "TIMEOUT") and not result.get("error"):
             result["error"] = "q3aformal produced no conclusive result"
         return result

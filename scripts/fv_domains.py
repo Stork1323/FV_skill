@@ -26,6 +26,8 @@ coherency; it tells the engineer (and the handoff report) where to look.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from collections import defaultdict, deque
 from datetime import datetime, timezone
@@ -75,6 +77,54 @@ def _param_int(value: Any, default: int = 1) -> int:
         return int(text, 2) if set(text) <= {"0", "1"} else int(text)
     except ValueError:
         return default
+
+
+def inputs_fingerprint(manifest: dict[str, Any]) -> str:
+    """What the domain analysis depends on: the RTL, defines, top, parameters, declared
+    clocks and resets, CDC settings and the RTL frontend's build. A different value means a
+    saved cdc.json is stale, for example after a q3aformal upgrade changed what its frontend
+    accepts or how it schedules clocks."""
+    from fv_tools import backend_version, frontend_config, frontend_name
+    h = hashlib.sha256()
+    src = source_files(manifest)
+    for p in src["sources"]:
+        h.update(str(p).encode())
+        try:
+            h.update(Path(p).read_bytes())
+        except OSError:
+            pass
+    try:
+        fe = frontend_name(manifest)
+    except FvError:
+        fe = ""
+    try:
+        cfg = frontend_config(manifest) if fe == "q3aformal" else {"kind": "yosys", "executable": "yosys"}
+        version = backend_version(cfg)
+    except Exception:  # noqa: BLE001 - a missing tool must not fail the fingerprint
+        version = ""
+    meta = {
+        "defines": list(src["defines"]), "include_dirs": [str(i) for i in src["include_dirs"]],
+        "top": manifest.get("top"), "parameters": manifest.get("parameters"),
+        "clock": manifest.get("clock"), "reset": manifest.get("reset"),
+        "clocks": manifest.get("clocks"), "resets": manifest.get("resets"),
+        "cdc": ((manifest.get("formal") or {}).get("cdc")), "frontend": fe, "frontend_version": version,
+    }
+    h.update(json.dumps(meta, sort_keys=True, default=str).encode())
+    return h.hexdigest()
+
+
+def cdc_is_stale(manifest: dict[str, Any], path: Path) -> bool:
+    """True when the saved cdc.json is missing, unreadable or built from other inputs."""
+    if not path.is_file():
+        return True
+    try:
+        saved = read_json(path).get("inputs_sha256")
+    except FvError:
+        return True
+    try:
+        return saved != inputs_fingerprint(manifest)
+    except Exception:  # noqa: BLE001 - when in doubt keep the file (best effort report)
+        return False
 
 
 def netlist(manifest: dict[str, Any], out_json: Path | None = None,
@@ -680,6 +730,10 @@ def analyze(manifest: dict[str, Any], write: bool = True) -> dict[str, Any]:
     doc = analyze_module(mod, cdc_cfg.get("sync_cells"))
     apply_related_clocks(doc, manifest)
     doc["generated_at"] = _now()
+    try:
+        doc["inputs_sha256"] = inputs_fingerprint(manifest)
+    except Exception:  # noqa: BLE001
+        doc["inputs_sha256"] = ""
     doc["design"] = {"name": manifest.get("name"), "top": manifest.get("top")}
     doc["declared"] = {
         "clocks": manifest.get("clocks") or ([manifest["clock"]] if manifest.get("clock") else []),

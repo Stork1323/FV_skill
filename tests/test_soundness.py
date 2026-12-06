@@ -181,6 +181,55 @@ class HistoryGatingTests(unittest.TestCase):
         self.assertNotIn("$past", async_body)
 
 
+class ActivationWindowTests(unittest.TestCase):
+    """The activation cover must show an attempt that the bound does not cut off."""
+
+    PROPS = [
+        {"id": "PRP-W-01", "kind": "next", "role": "assert", "trigger": "i_inc", "expr": "q != 4'd0"},
+        {"id": "PRP-W-02", "kind": "response", "role": "assert", "trigger": "i_inc",
+         "response": "q == 4'd0", "min_delay": 1, "max_delay": 3},
+        {"id": "PRP-W-03", "kind": "always", "role": "assert", "when": "i_inc", "expr": "q != 4'd9"},
+    ]
+
+    def test_window_per_kind_in_sva_and_depth(self) -> None:
+        aux, _matched = activation_covers(self.PROPS, COUNTER_DESIGN)
+        by = {c["activates"]: c for c in aux}
+        self.assertEqual([by[p].get("window", 0) for p in ("PRP-W-01", "PRP-W-02", "PRP-W-03")],
+                         [1, 3, 0])
+        self.assertIn("(i_inc) ##3 1'b1", "\n".join(_sva_body(by["PRP-W-02"], COUNTER_DESIGN)))
+        self.assertNotIn("##", "\n".join(_sva_body(by["PRP-W-03"], COUNTER_DESIGN)))
+        self.assertEqual(min_depth(by["PRP-W-02"], 2) - min_depth(by["PRP-W-03"], 2), 3)
+
+    def test_monitor_delays_the_cover_by_the_window(self) -> None:
+        from fv_render import _cover_monitor
+        aux, _matched = activation_covers(self.PROPS[1:2], COUNTER_DESIGN)
+        ports = [{"name": n, "direction": "input", "dims": [], "width": 1}
+                 for n in ("i_clk", "i_rst_n", "i_inc")]
+        ports.append({"name": "q", "direction": "output", "dims": ["[3:0]"], "width": 4})
+        mon = _cover_monitor(aux[0], COUNTER_DESIGN, {"top": "counter", "ports": ports,
+                                                      "parameters": {}}, "fv_mon", "cover")
+        self.assertIn("fv_cov_d1 <=", mon)
+        self.assertIn("fv_cov_d3 <= fv_cov_d2 &&", mon)
+        self.assertIn("assign fv_cover = (fv_armed) && fv_cov_d3;", mon)
+
+
+class ActionSeverityTests(unittest.TestCase):
+    def test_action_block_follows_severity(self) -> None:
+        from fv_render import _sva_checker
+        ports = [{"name": n, "direction": "input", "dims": [], "width": 1}
+                 for n in ("i_clk", "i_rst_n", "i_inc")]
+        ports.append({"name": "q", "direction": "output", "dims": ["[3:0]"], "width": 4})
+        iface = {"top": "counter", "ports": ports, "parameters": {}}
+        props = [{"id": f"P{i}", "kind": "always", "role": "assert", "expr": "q != 4'd9",
+                  "title": "t", **({"severity": sev} if sev else {})}
+                 for i, sev in enumerate((None, "error", "warning", "info"))]
+        text = _sva_checker(props, COUNTER_DESIGN, iface)
+        self.assertIn('else $error("formal-sva: P0 failed")', text)
+        self.assertIn('else $error("formal-sva: P1 failed")', text)
+        self.assertIn('else $warning("formal-sva: P2 failed")', text)
+        self.assertIn('else $info("formal-sva: P3 failed")', text)
+
+
 class DepthRuleTests(unittest.TestCase):
     def test_min_depth_per_kind(self) -> None:
         self.assertEqual(min_depth({"kind": "always", "role": "assert"}, 2), 3)

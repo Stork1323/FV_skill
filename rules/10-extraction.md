@@ -16,9 +16,14 @@ only LLM-authored file.
 4. `quote` is verbatim inside the cited `source` lines.
 5. Formalize the main functions (counters, FIFOs, FSMs, handshakes, datapaths).
    "Internal" is not a reason to give up: use a sub-module target whose ports
-   expose the behaviour, or a spec model.
+   expose the behaviour, or a spec model. A combinational sub-module is a target
+   too (no `clock`/`reset`: it is checked inside its clocked parent, on the
+   parent's corresponding clock); never add debug ports to the RTL to reach it.
 6. Spec models encode the spec's rules, never a copy of the RTL logic.
 7. A target that instantiates modules with no RTL (black boxes) is refused. Add
    the models to `rtl.sources`.
 8. A failing property is kept and explained (`findings`, with an owner) unless it
    misstates the spec. Never weaken it to make it pass.
+9. One behaviour, one property. When several spec points state the same check,
+   write it once and list its id in the other items' `covered_by`; `analyze`
+   rejects properties of one target with the same meaning (`PROPERTY_DUPLICATE`).

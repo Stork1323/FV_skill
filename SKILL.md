@@ -36,7 +36,10 @@ SVA style: [rules/30-sva.md](rules/30-sva.md). The older requirements.md flow:
 3. **Demonstrate the main functions** (counters, FIFOs, FSMs, handshakes, datapaths), not
    just reset values. Every behavioural requirement of a Mandatory feature has an
    assertion, every assertion is activated (auto `ACT-*` covers), and each feature has a
-   cover of its main scenario. Never weaken or delete a property to make it pass.
+   reached cover of its main scenario, written as a conjunction over outputs or models
+   (activation witnesses alone leave it `PARTIAL`). Each behaviour is checked once: spec
+   points that state the same check share one property through `covered_by`. Never
+   weaken or delete a property to make it pass.
 4. **Human gates are human.** Never run `approve-sva` (except `--print-digest`), never
    write `sva_approval.json`, `answers.json`, `signoff_exceptions.json` or
    `spec_sva_waivers.json`. Ask the user.
@@ -65,7 +68,10 @@ else is deterministic, standard-library Python.
 
 **Targets.** Main functions usually live in sub-modules configured by CSR fields: put their
 properties on a sub-module target, where those fields are free inputs. Use the top for
-reset values and integration. **Spec models** (auxiliary registers) hold spec state the
+reset values and integration. A module without its own clock or reset (combinational logic)
+is a target too: omit `clock`/`reset` and it is checked inside its clocked parent, on the
+parent's clock that drives its registers (`context` picks another ancestor); never add debug
+ports to the RTL for it. **Spec models** (auxiliary registers) hold spec state the
 ports do not show: a reference FIFO, the committed PERIOD, cycles since a tick.
 After adding cell models or defines, re-read the RTL with
 `fv.py analyze --design D --refresh-inventory` (never `--scaffold --force`, which
@@ -92,4 +98,5 @@ owner, and the targets. Never call a point verified before the ordered run after
 * One configuration per target (`targets[].parameters`); integer parameters only.
 * Q3AFORMAL cannot start from reset: model-vs-DUT invariants usually end `BMC_PASS`.
 * CDC is classified structurally; metastability, MTBF and reset ordering are not proven.
-* Unbounded liveness is outside the property kinds: record it as a limitation.
+* Unbounded liveness ("eventually") is outside the property kinds: use a bounded
+  `response` only when the spec gives the deadline; otherwise record it as a limitation.

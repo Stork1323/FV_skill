@@ -62,6 +62,28 @@ class MutantGenerationTests(unittest.TestCase):
         for c in cands:
             self.assertEqual(COUNTER_RTL[c["start"]:c["end"]], c["old"])
 
+    def test_boundary_and_logic_operators(self) -> None:
+        rtl = (
+            "module m (input clk, input rst_n, input [3:0] a, output reg [3:0] q, output o_f);\n"
+            "  integer i;\n"
+            "  always @(posedge clk or negedge rst_n) begin\n"
+            "    if (!rst_n) q <= 4'd0;\n"
+            "    else if (a < 4'd3 && q != 4'hF) q <= q + 4'd1;\n"
+            "    for (i = 0; i < 4; i = i + 1) q[i] <= a[i];\n"
+            "  end\n"
+            "  assign o_f = (q == 4'd15) || (a >= 2);\n"
+            "endmodule\n")
+        got = {(c["op"], c["old"], c["new"], c["line"]) for c in candidates(rtl, "m")
+               if c["op"] in ("logic_swap", "rel_boundary", "const_off_by_one")}
+        self.assertEqual(got, {
+            ("logic_swap", "&&", "||", 5), ("logic_swap", "||", "&&", 8),
+            ("rel_boundary", "<", "<=", 5), ("rel_boundary", ">=", ">", 8),
+            ("const_off_by_one", "4'd3", "4'd2", 5), ("const_off_by_one", "4'hF", "4'd14", 5),
+            ("const_off_by_one", "4'd15", "4'd14", 8), ("const_off_by_one", "2", "1", 8),
+        })   # never the `<=` of an assignment, never a `for` header
+        for c in candidates(rtl, "m"):
+            self.assertEqual(rtl[c["start"]:c["end"]], c["old"])
+
     def test_select_round_robin(self) -> None:
         cands = candidates(COUNTER_RTL, "counter")
         picked = select(cands, 2)
@@ -96,6 +118,50 @@ class FlowTests(unittest.TestCase):
         ids = {p["id"]: p for p in res["properties"]}
         self.assertIn("PRP-INC-01", ids)                     # ... but its result is kept
         self.assertTrue(ids["PRP-INC-01"].get("carried_over"))
+
+    def test_rerun_after_a_property_fix_keeps_unrelated_results(self) -> None:
+        # Regression (022 APB I2S, S-022-3): fixing one property changed the contract hash
+        # and every other result of the target was dropped on the --property re-run.
+        apath = self.project / "formal" / "spec" / "spec_analysis.json"
+        doc = json.loads(apath.read_text())
+        doc["items"][0]["properties"][0]["title"] = "q is zero while reset is held"
+        apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = ta._cli("analyze", "--design", self.design, "--run", "--backend", "yosys",
+                               "--property", "PRP-RST-01")
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("were dropped", out + err)
+        rpath = (self.project / "formal" / "targets" / "counter" / "formal" / "results"
+                 / "formal_results.json")
+        ids = {p["id"]: p for p in json.loads(rpath.read_text())["properties"]}
+        self.assertTrue(ids["PRP-INC-01"].get("carried_over"))
+        self.assertTrue(ids["COV-INC-01"].get("carried_over"))
+        # A change to a spec model can change every result that reads it: those are dropped.
+        doc["targets"][0]["models"][0]["description"] = "spec count, +1 per enabled edge"
+        doc["targets"][0]["models"][0]["next"] = "i_inc ? m_q + 4'd2 : m_q"
+        apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = ta._cli("analyze", "--design", self.design, "--run", "--backend", "yosys",
+                               "--property", "PRP-RST-01")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("were dropped", out + err)
+        ids = {p["id"]: p for p in json.loads(rpath.read_text())["properties"]}
+        self.assertNotIn("PRP-INC-01", ids)
+
+    def test_rerun_after_a_tool_upgrade_drops_the_old_build_results(self) -> None:
+        # Regression (riscv_v2 re-check on a new q3aformal build): a --property re-run kept
+        # the other results of the target although they came from the previous tool build,
+        # under a results file that names the new build.
+        rpath = (self.project / "formal" / "targets" / "counter" / "formal" / "results"
+                 / "formal_results.json")
+        doc = json.loads(rpath.read_text())
+        doc["backend"]["version"] = "Yosys 0.70 (an older build)"
+        rpath.write_text(json.dumps(doc))
+        rc, out, err = ta._cli("analyze", "--design", self.design, "--run", "--backend", "yosys",
+                               "--property", "PRP-RST-01")
+        self.assertEqual(rc, 0, out + err)
+        self.assertIn("came from yosys (Yosys 0.70", out + err)
+        ids = {p["id"]: p for p in json.loads(rpath.read_text())["properties"]}
+        self.assertIn("PRP-RST-01", ids)
+        self.assertNotIn("PRP-INC-01", ids)
 
     def test_mutation_kills_and_reports(self) -> None:
         rc, out, err = ta._cli("mutate", "--design", self.design, "--max-mutants", "6")
@@ -146,3 +212,34 @@ class CdcTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SharedSlotTests(unittest.TestCase):
+    def test_targets_share_one_pool_of_tool_slots(self) -> None:
+        import threading
+        import time
+        from concurrent.futures import ThreadPoolExecutor
+        import fv_run
+        live, peak, lock = [0], [0], threading.Lock()
+
+        def fake(*_a, **_k):
+            with lock:
+                live[0] += 1
+                peak[0] = max(peak[0], live[0])
+            time.sleep(0.05)
+            with lock:
+                live[0] -= 1
+            return {}
+
+        orig = fv_run.run_property
+        fv_run.run_property = fake
+        fv_run.set_shared_slots(2)
+        try:
+            # two "targets", each with a pool as wide as all the jobs
+            with ThreadPoolExecutor(max_workers=6) as pool:
+                for f in [pool.submit(fv_run._run_in_slot) for _ in range(6)]:
+                    f.result()
+        finally:
+            fv_run.run_property = orig
+            fv_run.set_shared_slots(None)
+        self.assertEqual(peak[0], 2)

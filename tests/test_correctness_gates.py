@@ -204,6 +204,25 @@ class FeatureCorrectnessTests(unittest.TestCase):
         doc = feature_correctness(self.BUNDLE, reqs, props)
         self.assertEqual(doc["features"][0]["verdict"], "FAILING")
 
+    def test_activation_witnesses_alone_are_partial(self) -> None:
+        reqs = [{"id": "REQ-001", "disposition": "formalized", "status": "PROVEN"},
+                {"id": "REQ-002", "disposition": "formalized", "status": "PROVEN"}]
+        props = [
+            _prop("PRP-REQ-001-01", "assert", "PROVEN", req="REQ-001",
+                  activation={"status": "WITNESSED"}),
+            _prop("PRP-REQ-002-01", "assert", "PROVEN", req="REQ-002",
+                  activation={"status": "UNCONDITIONAL"}),
+            {**_prop("ACT-REQ-001-01", "cover", "COVERED", req="REQ-001"), "auto": True},
+        ]
+        f01 = feature_correctness(self.BUNDLE, reqs, props)["features"][0]
+        self.assertEqual(f01["verdict"], "PARTIAL")
+        self.assertFalse(f01["blocking"])
+        self.assertIn("main scenario", " ".join(f01["reasons"]))
+        props.append(_prop("COV-REQ-001-01", "cover", "COVERED", req="REQ-001"))
+        f01 = feature_correctness(self.BUNDLE, reqs, props)["features"][0]
+        self.assertEqual(f01["verdict"], "DEMONSTRATED")
+        self.assertEqual(f01["scenario_covers"], ["COV-REQ-001-01"])
+
     def test_contract_gap_for_unchecked_mandatory_feature(self) -> None:
         contract = {"requirements": [{"id": "REQ-001", "disposition": "not_formalizable"},
                                      {"id": "REQ-002", "disposition": "not_formalizable"}],

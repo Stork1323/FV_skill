@@ -39,6 +39,7 @@ from fv_common import (
     is_concise,
     load_manifest,
     normalize_text,
+    words,
     output_root,
     project_root,
     read_json,
@@ -48,6 +49,7 @@ from fv_common import (
     write_json,
     write_text,
 )
+from fv_context import CONTEXT_KEYS, is_context_target
 
 ANALYSIS_SCHEMA_VERSION = "2.0"
 SKILL_PROMPT = SKILL_ROOT / "prompts" / "analyze.md"
@@ -204,9 +206,38 @@ def _quote_of(lines: list[str], point: dict[str, Any]) -> str:
     """The inventory text of a point, as a verbatim excerpt of its line."""
     text = str(point.get("text") or "").strip()
     line = lines[point["line"] - 1] if 0 < point["line"] <= len(lines) else ""
-    if text and _norm(text) in _norm(line):
+    if text and _norm(text) in _norm(line) and _quote_ok(text):
         return text[:300]
+    # A short inventory text (a feature-table name such as "AXI ID echo") is not a sentence
+    # the contract accepts as evidence; quote the whole line (the table row) instead.
     return line.strip().strip("|").strip()[:300]
+
+
+QUOTE_MIN_CHARS = 20
+QUOTE_MIN_WORDS = 3
+
+
+def _quote_ok(quote: str) -> bool:
+    """Same evidence rule as the contract validator (fv_contract EVIDENCE_QUOTE)."""
+    quote = quote.strip()
+    return len(quote) >= QUOTE_MIN_CHARS and len(words(quote)) >= QUOTE_MIN_WORDS
+
+
+def _declared_in_sources(manifest: dict[str, Any], module: str) -> bool:
+    """True when some RTL source of the design declares ``module``."""
+    try:
+        from fv_common import source_files
+        paths = source_files(manifest)["sources"]
+    except Exception:  # noqa: BLE001 - only used for a hint
+        return False
+    pat = re.compile(r"\bmodule\s+(?:automatic\s+|static\s+)?" + re.escape(module) + r"\b")
+    for p in paths:
+        try:
+            if pat.search(Path(p).read_text(encoding="utf-8", errors="replace")):
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def _line_range(raw: Any) -> tuple[int, int] | None:
@@ -243,6 +274,96 @@ def item_targets(item: dict[str, Any]) -> list[str]:
     return sorted({t for t in ts if t})
 
 
+def _inventory_ports(manifest: dict[str, Any]) -> dict[str, dict[str, dict[str, Any]]]:
+    """module -> port name -> port, from the cached RTL inventory (empty if there is none)."""
+    try:
+        doc = read_json(output_root(manifest) / "formal" / "spec" / "rtl_modules.json")
+    except Exception:
+        return {}
+    out: dict[str, dict[str, dict[str, Any]]] = {}
+    for m in (doc.get("modules") if isinstance(doc, dict) else None) or []:
+        if isinstance(m, dict) and m.get("module"):
+            out[str(m["module"])] = {str(q.get("name")): q for q in m.get("ports") or []
+                                     if isinstance(q, dict) and q.get("name")}
+    return out
+
+
+def _target_signal(t: dict[str, Any], key: str) -> str | None:
+    v = t.get(key)
+    if isinstance(v, dict):
+        return str(v.get("signal") or "") or None
+    return str(v) if v else None
+
+
+def _check_overlaps(manifest: dict[str, Any], tids: dict[str, dict[str, Any]],
+                    checks: list[tuple[str, str, dict[str, Any], str]], res: Result) -> None:
+    """One behaviour, one property: properties of one target that check the same thing.
+
+    Same claim (same role, clock, reset handling, timing and logically equivalent
+    conditions) is an error: the SVA would be generated, run and reviewed twice. An
+    `always` property implied by another one is a warning: it only adds a failure of its
+    own. The fix is `covered_by`, which lets several spec points cite one property.
+    """
+    from fv_equiv import claim, duplicates
+
+    ports_by_module = _inventory_ports(manifest)
+    where = {id(p): (w, iid) for w, iid, p, _t in checks}
+    for tid, t in tids.items():
+        props = [p for _w, _i, p, tt in checks if tt == tid]
+        if len(props) < 2:
+            continue
+        ports: dict[str, dict[str, Any]] = {}
+        if not t.get("parameters"):         # inventory widths are at the default parameters
+            ports.update(ports_by_module.get(str(t.get("module"))) or {})
+            ctx_mod = (t.get("context") or {}).get("module") if isinstance(t.get("context"), dict) else None
+            for name, q in (ports_by_module.get(str(ctx_mod)) or {}).items() if ctx_mod else ():
+                ports.setdefault(name, q)
+        clk, rst = _target_signal(t, "clock"), _target_signal(t, "reset")
+        try:
+            dups = duplicates(props, ports, clk, rst)
+        except Exception:    # never let the comparison hide the other validation results
+            continue
+        dup_ids = set()
+        for dup, first in dups:
+            w, iid = where[id(dup)]
+            _fw, fiid = where[id(first)]
+            dup_ids.add(id(dup))
+            if iid == fiid:
+                res.error("PROPERTY_DUPLICATE", w,
+                          f"{dup.get('id')} checks the same as {first.get('id')} on target {tid!r}; "
+                          f"delete {dup.get('id')}")
+            else:
+                res.error("PROPERTY_DUPLICATE", w,
+                          f"{dup.get('id')} checks the same as {first.get('id')} (item {fiid}) on target "
+                          f"{tid!r}: write the check once. Delete {dup.get('id')} and add "
+                          f"\"{first.get('id')}\" to `covered_by` of {iid} (or keep {dup.get('id')} and "
+                          f"cite it from {fiid} instead)")
+        alw = []
+        for p in props:
+            if id(p) in dup_ids or p.get("kind") != "always" or p.get("role") not in ("assert", "assume"):
+                continue
+            c = claim(p, ports, clk, rst)
+            if c is not None and c.conditions and c.conditions[0].formula is not None:
+                alw.append((p, c))
+        for i, (p, c) in enumerate(alw):
+            for q, d in alw[i + 1:]:
+                if c.key != d.key:
+                    continue
+                if c.conditions[0].implies(d.conditions[0]):
+                    strong, weak = p, q
+                elif d.conditions[0].implies(c.conditions[0]):
+                    strong, weak = q, p
+                else:
+                    continue
+                w, iid = where[id(weak)]
+                _sw, siid = where[id(strong)]
+                res.warn("PROPERTY_IMPLIED", w,
+                         f"{weak.get('id')} is implied by {strong.get('id')} (item {siid}) on target "
+                         f"{tid!r}: whenever {strong.get('id')} holds, {weak.get('id')} holds too. Keep it "
+                         f"only if {iid} needs a failure of its own; otherwise delete it and add "
+                         f"\"{strong.get('id')}\" to `covered_by` of {iid}")
+
+
 def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -> tuple[Result, dict[str, Any]]:
     res = Result()
     analysis = analysis if analysis is not None else load(manifest)
@@ -267,8 +388,24 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
         if t["id"] in tids:
             res.error("TARGET", where, f"duplicate target id {t['id']!r}")
         tids[str(t["id"])] = t
-        if not t.get("clock") or not t.get("reset"):
-            res.error("TARGET", where, "target needs `clock` and `reset` (the module's own ports)")
+        ctx = t.get("context")
+        if ctx is not None and not isinstance(ctx, dict):
+            res.error("TARGET_CONTEXT", where, "`context` must be an object: {\"module\": parent module "
+                      "(optional), \"instance\": instance path under the design top (optional)}")
+        elif isinstance(ctx, dict):
+            bad = sorted(set(ctx) - CONTEXT_KEYS)
+            if bad:
+                res.error("TARGET_CONTEXT", where, f"unknown context key(s) {', '.join(bad)}; allowed: "
+                          + ", ".join(sorted(CONTEXT_KEYS)))
+        if is_context_target(t):
+            if t.get("parameters"):
+                res.error("TARGET_CONTEXT", where, "a target checked inside its parent takes its "
+                          "configuration from the design top: remove `parameters` (set design.json "
+                          "`parameters` instead)")
+        elif not t.get("clock") or not t.get("reset"):
+            res.error("TARGET", where, "target needs `clock` and `reset` (the module's own ports). A "
+                      "module without its own clock or reset port (combinational logic, a storage "
+                      "array) is checked inside its clocked parent: omit both, or add `context`")
         if not str(t.get("description") or "").strip():
             res.warn("TARGET", where, "describe why this module is a verification target")
         rd = t.get("required_depth")
@@ -299,8 +436,14 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
                       "would be unconstrained and proofs through them meaningless. Add their models to "
                       "design.json rtl.sources (or list them in formal.allow_blackboxes with a reason)")
         if mods and not any(m["module"] == t["module"] for m in mods):
+            hint = ""
+            if _declared_in_sources(manifest, str(t["module"])):
+                hint = (": it is declared in the RTL sources but not instantiated under the top's "
+                        "current parameters (e.g. a generate branch the default configuration "
+                        "disables). Set the top parameters that enable it in design.json "
+                        "`parameters`, then `fv.py analyze --refresh-inventory`")
             res.error("TARGET", f"target {tid}", f"module {t['module']!r} is not in the elaborated RTL "
-                      f"under {manifest.get('top')}")
+                      f"under {manifest.get('top')}{hint}")
 
     # items ------------------------------------------------------------------------------------
     items = analysis.get("items") or []
@@ -308,6 +451,7 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
         res.error("ITEMS", "items", "the analysis has no items")
     ids: set[str] = set()
     pids: set[str] = set()
+    checks: list[tuple[str, str, dict[str, Any], str]] = []    # (where, item, property, target)
     covered_ids: set[str] = set()
     covered_lines: set[int] = set()
     for i, it in enumerate(items):
@@ -352,16 +496,21 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
         # evidence: an ID-defined point's verbatim text is already in the inventory, so the
         # author may omit source/quote (or keep the scaffold's pre-filled ones).
         sids = [str(x) for x in it.get("spec_ids") or []]
-        if sids and all(x in defined for x in sids):
+        # Evidence is derived from the ID-defined points of the item; inventory ids
+        # (NS-/INV- sentences) grouped with them need no evidence of their own.
+        dsids = sorted((x for x in sids if x in defined), key=lambda x: defined[x]["line"])
+        if dsids:
             if not it.get("source") or not str(it.get("quote") or "").strip() \
                     or str(it.get("quote") or "").startswith("TODO"):
-                first = defined[sids[0]]
-                lo = min(defined[x]["line"] for x in sids)
-                hi = max(defined[x]["line"] for x in sids)
+                # Quote the lowest-line point: the contract takes the evidence section from
+                # the first line of `source`, so the quote must come from that section.
+                first = defined[dsids[0]]
+                lo = first["line"]
+                hi = max(defined[x]["line"] for x in dsids)
                 it["source"] = f"L{lo}" if lo == hi else f"L{lo}-L{hi}"
                 it["quote"] = _quote_of(lines, first)
                 it["_evidence"] = "inventory"
-            covered_lines.update(defined[x]["line"] for x in sids)
+            covered_lines.update(defined[x]["line"] for x in dsids)
         rng = _line_range(it.get("source"))
         quote = str(it.get("quote") or "")
         if not rng:
@@ -370,9 +519,11 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
             res.error("SOURCE", where, f"source {it.get('source')} is beyond the end of the spec")
         else:
             covered_lines.update(range(rng[0], rng[1] + 1))
-            window = _norm(" ".join(lines[rng[0] - 1:rng[1]]))
-            if len(quote.strip()) < 10:
-                res.error("QUOTE", where, "quote must be a verbatim excerpt (>= 10 characters)")
+            window = _norm("\n".join(lines[rng[0] - 1:rng[1]]))   # per line: `_` pairs never span lines
+            if not _quote_ok(quote):
+                res.error("QUOTE", where, "quote must be a verbatim sentence or clause "
+                          f"(>= {QUOTE_MIN_CHARS} characters, >= {QUOTE_MIN_WORDS} words); "
+                          "quote the whole sentence or table row")
             elif _norm(quote) not in window:
                 res.error("QUOTE", where, f"quote is not verbatim inside {it.get('source')}")
         # properties
@@ -381,8 +532,12 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
         if verdict in ("formalizable", "partially_formalizable") and not props and not covered_by:
             res.error("PROPERTIES", where, f"a {verdict} item needs properties, or `covered_by` "
                       "naming the properties of other items that check it")
-        if verdict == "not_formalizable" and (props or covered_by):
+        if verdict == "not_formalizable" and props:
             res.error("PROPERTIES", where, "a not_formalizable item must not carry properties")
+        elif verdict == "not_formalizable" and covered_by:
+            res.error("PROPERTIES", where, "a not_formalizable item must not list `covered_by`; if "
+                      "the named properties check this spec point, classify it formalizable (or "
+                      "partially_formalizable) and keep `covered_by`, otherwise drop `covered_by`")
         if verdict == "formalizable" and missing:
             res.warn("MISSING", where, "formalizable item lists missing information; is it partial?")
         for j, p in enumerate(props):
@@ -399,6 +554,8 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
             tgt = str(p.get("target") or it.get("target") or "")
             if tgt not in tids:
                 res.error("PROPERTY_TARGET", pw, f"target {tgt!r} is not declared in `targets`")
+            else:
+                checks.append((pw, iid, p, tgt))
             if p.get("req") and p.get("req") != iid:
                 res.error("PROPERTY", pw, "property `req` is filled automatically; omit it")
 
@@ -407,6 +564,7 @@ def validate(manifest: dict[str, Any], analysis: dict[str, Any] | None = None) -
             if str(ref) not in pids:
                 res.error("COVERED_BY", f"items[{i}] ({it.get('id')})",
                           f"covered_by names unknown property {ref!r}")
+    _check_overlaps(manifest, tids, checks, res)
 
     # inventory coverage ------------------------------------------------------------------------
     prefixes = tuple((analysis.get("inventory") or {}).get("id_prefixes") or DEFAULT_ID_PREFIXES)
@@ -644,7 +802,7 @@ def _abs(manifest: dict[str, Any], raw: Any) -> str:
 
 
 def _target_manifest_doc(manifest: dict[str, Any], analysis: dict[str, Any],
-                         t: dict[str, Any]) -> dict[str, Any]:
+                         t: dict[str, Any], ctx: dict[str, Any] | None = None) -> dict[str, Any]:
     rtl = dict(manifest.get("rtl") or {})
     for key in ("filelist",):
         if rtl.get(key):
@@ -679,6 +837,26 @@ def _target_manifest_doc(manifest: dict[str, Any], analysis: dict[str, Any],
     for key in ("clocks", "resets"):
         if t.get(key):
             doc[key] = [_clean(x) for x in t[key]]
+    if ctx:
+        # Checked inside its clocked parent: the engine elaborates the generated harness,
+        # whose inputs are the parent's inputs and whose outputs are the module's ports.
+        doc["top"] = ctx["harness_module"]
+        rtl["sources"] = list(rtl.get("sources") or []) + [ctx["harness_file"]]
+        doc["rtl"] = rtl
+        doc["clock"] = {"signal": ctx["clock"]["signal"], "edge": ctx["clock"]["edge"]}
+        doc["reset"] = {k: ctx["reset"][k] for k in ("signal", "active", "kind", "cycles")}
+        doc["parameters"] = dict(ctx.get("module_parameters") or {})
+        for key in ("clocks", "resets"):
+            if ctx.get(key):
+                doc[key] = [dict(x) for x in ctx[key]]
+        doc["context"] = {
+            "module": ctx["module"], "instance": ctx["instance"],
+            "context_module": ctx["context_module"], "relative_instance": ctx["relative_instance"],
+            "clock_port": ctx["clock"]["port"], "reset_port": ctx["reset"]["port"],
+            "inputs": [{"name": x["name"], "harness": x["harness"]} for x in ctx.get("inputs") or []],
+            "ports": [{"name": q["name"], "direction": q["direction"]} for q in ctx.get("ports") or []
+                      if q.get("observable")],
+        }
     return doc
 
 
@@ -722,7 +900,25 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     (tdir / "formal" / "spec").mkdir(parents=True, exist_ok=True)
     (tdir / "formal" / "schemas").mkdir(parents=True, exist_ok=True)
     tdesign = tdir / "formal" / "design.json"
-    write_json(tdesign, _target_manifest_doc(manifest, analysis, t))
+    ctx = None
+    if is_context_target(t):
+        from fv_context import prepare as prepare_context, summary as context_summary
+        try:
+            ctx = prepare_context(manifest, t, tdir / "formal" / "context")
+        except FvError as exc:
+            return {"id": t["id"], "module": t["module"], "properties": 0,
+                    "errors": [f"TARGET_CONTEXT: {exc}"], "warnings": []}
+        try:
+            mods = rtl_modules(manifest)
+        except FvError:
+            mods = []
+        allowed = set((manifest.get("formal") or {}).get("allow_blackboxes") or [])
+        bb = [b for b in undefined_modules(mods, ctx["context_module"]) if b not in allowed] if mods else []
+        if bb:
+            return {"id": t["id"], "module": t["module"], "properties": 0, "warnings": [],
+                    "errors": [f"BLACKBOX: the context module {ctx['context_module']} instantiates "
+                               f"modules with no RTL ({', '.join(bb)})"]}
+    write_json(tdesign, _target_manifest_doc(manifest, analysis, t, ctx))
     tools_src = Path(manifest["_paths"]["tools"])
     if tools_src.is_file() and not is_concise(manifest):
         (tdir / "formal" / "tools.json").write_text(tools_src.read_text(encoding="utf-8"), encoding="utf-8")
@@ -776,6 +972,8 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
         for p in mine:
             q = {k: v for k, v in p.items() if k not in ("target", "required_depth")}
             q["req"] = engine_req_id(it["id"])
+            if ctx and ctx.get("clocks") and not q.get("clock") and not q.get("domain"):
+                q["clock"] = ctx["clock"]["signal"]     # the parent's corresponding clock
             q.setdefault("feature", it.get("feature") if it.get("feature") in feat_ids else default_feature)
             q.setdefault("evidence", evidence)
             q.setdefault("title", it.get("statement") or it["id"])
@@ -811,6 +1009,12 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
     out: dict[str, Any] = {"id": t["id"], "module": t["module"], "design": rel_to(project_root(manifest), tdesign),
                            "properties": len(properties), "requirements": len(creqs),
                            "errors": [], "warnings": []}
+    if ctx:
+        out["context"] = context_summary(ctx)
+        for u in ctx.get("unobservable") or []:
+            out["warnings"].append(f"TARGET_CONTEXT: port {u['port']} of {t['module']} cannot be "
+                                   f"observed in {ctx['context_module']} ({u['why']})")
+        out["warnings"] += [f"TARGET_CONTEXT: {n}" for n in ctx.get("notes") or []]
     try:
         bundle = prepare(tman, quiet=True)
     except FvError as exc:
@@ -818,7 +1022,7 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
         return out
     iface_params = (bundle.get("interface") or {}).get("parameters") or {}
     params = dict(iface_params)
-    params.update(t.get("parameters") or {})
+    params.update(t.get("parameters") or {} if not ctx else ctx.get("module_parameters") or {})
     apath = analysis_path(manifest)
     contract = {
         "schema_version": "1.0",
@@ -833,22 +1037,33 @@ def build_target(manifest: dict[str, Any], analysis: dict[str, Any], t: dict[str
             "validation_feedback": [], "repair_history": [],
             "generated_by": "formal-sva/fv_analysis.py (target " + t["id"] + ")",
         },
-        "design": {"name": tman.get("name") or t["module"], "top": t["module"],
-                   "clock": _clean(t.get("clock")), "reset": _clean(t.get("reset")), "parameters": params,
+        "design": {"name": tman.get("name") or t["module"], "top": tman["top"],
+                   "clock": _clean(tman.get("clock")), "reset": _clean(tman.get("reset")), "parameters": params,
                    "notes": str(t.get("description") or "")[:300] or f"verification target {t['id']}"},
         "requirements": creqs,
         "properties": properties,
         "scope": {"configuration": params,
                   "reset_plan": t.get("reset_plan") or "free",
-                  "proven": [f"Block-level properties of {t['module']} at the configuration above."],
-                  "not_proven": list(t.get("not_proven") or []) or [
-                      "Behaviour that depends on the surrounding design is not checked at this target."]},
+                  "proven": [f"Block-level properties of {t['module']} at the configuration above."
+                             if not ctx else
+                             f"Properties of {t['module']} (instance {ctx['instance']}) inside "
+                             f"{ctx['context_module']}, sampled on its clock {ctx['clock']['port']} "
+                             f"({ctx['clock']['edge']}) under its reset {ctx['reset']['port']}."],
+                  "not_proven": list(t.get("not_proven") or []) or (
+                      ["Behaviour that depends on the surrounding design is not checked at this target."]
+                      if not ctx else
+                      [f"The inputs of {ctx['context_module']} are free: behaviour that depends on the "
+                       f"design around {ctx['context_module']} is not checked at this target."])},
     }
     for key in ("clocks", "resets"):
-        if t.get(key):
-            contract["design"][key] = [_clean(x) for x in t[key]]
+        src = tman if ctx else t
+        if src.get(key):
+            contract["design"][key] = [_clean(x) for x in src[key]]
     if t.get("models"):
         contract["models"] = t["models"]
+        if ctx and ctx.get("clocks"):
+            contract["models"] = [m if m.get("clock") or m.get("domain")
+                                  else {**m, "clock": ctx["clock"]["signal"]} for m in t["models"]]
     write_json(contract_path, contract)
     try:
         validation, *_ = validate_design(tman, contract_path, False)
@@ -984,8 +1199,10 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
     counts = defaultdict(int)
     kind_counts: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
     for r in rows:
-        counts[r["verdict"]] += 1
-        kind_counts[r["kind"]][r["verdict"]] += 1
+        counts[str(r["verdict"])] += 1
+        # An item that failed validation (no kind or verdict) still gets a row: the report is
+        # written so the validation errors can be read next to it.
+        kind_counts[str(r["kind"] or "(missing)")][str(r["verdict"])] += 1
     missing_by_from: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for it in items:
         for m in it.get("missing") or []:
@@ -1023,6 +1240,10 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
     # SVA catalog --------------------------------------------------------------------------------
     cat_items = []
     model_sv: dict[str, str] = {}
+    cited: dict[str, list[str]] = defaultdict(list)     # property -> items citing it in covered_by
+    for it in items:
+        for ref in it.get("covered_by") or []:
+            cited[str(ref)].append(str(it.get("id")))
     for t in analysis.get("targets") or []:
         tdir = target_dir(manifest, t["id"])
         checker = tdir / "formal" / "src" / "generated" / "fv_sva_checker.sv"
@@ -1038,7 +1259,8 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
                 r = results.get(pid) or {}
                 cat_items.append({
                     "id": pid, "target": t["id"], "module": t["module"], "item": it.get("id"),
-                    "spec_ids": it.get("spec_ids") or [], "feature": it.get("feature"),
+                    "spec_ids": it.get("spec_ids") or [], "also_items": cited.get(pid, []),
+                    "feature": it.get("feature"),
                     "kind": p.get("kind"), "role": p.get("role"), "title": p.get("title"),
                     "fields": {k: p.get(k) for k in ("domain", "when", "trigger", "expr", "response",
                                                      "response_domain", "min_delay", "max_delay",
@@ -1057,6 +1279,7 @@ def build_reports(manifest: dict[str, Any], analysis: dict[str, Any], validation
                         "models": len(models)},
             "targets": [{**{k: t.get(k) for k in ("id", "module", "description", "parameters", "clock",
                                                    "reset", "depth")},
+                         "context": next((x.get("context") for x in targets if x.get("id") == t["id"]), None),
                          "model_sv": model_sv.get(t["id"], "")}
                         for t in analysis.get("targets") or []],
             "models": models, "properties": cat_items}
@@ -1116,12 +1339,7 @@ def write_project_views(manifest: dict[str, Any], analysis: dict[str, Any], fdoc
     root = project_root(manifest)
     reports = Path(manifest["_paths"]["reports"])
     tres = _target_results(manifest, analysis)
-    if manifest.get("clocks") or not (reports / "cdc.json").is_file():
-        try:
-            from fv_domains import analyze as analyze_domains
-            analyze_domains(manifest, write=True)
-        except Exception as exc:  # noqa: BLE001 - structural CDC is informative here
-            write_json(reports / "cdc.json", {"schema_version": "1.0", "error": str(exc), "crossings": []})
+    refresh_cdc(manifest)
     run_by_target = {t["id"]: t.get("run") for t in targets if t.get("run")}
     approval = root / "formal" / "spec" / "sva_approval.json"
     preview = any((r or {}).get("preview") for r in run_by_target.values()) or any(
@@ -1222,6 +1440,10 @@ def write_project_views(manifest: dict[str, Any], analysis: dict[str, Any], fdoc
         if not covers and f["result"] != "-":
             add("verification", "feature_no_cover", f"feature {f['id']} has no explicit cover of its main "
                 "scenario (auto activation covers only show that triggers are reachable)", item=f["id"])
+    blocker = frontend_backend_blocker(manifest)
+    if blocker:
+        add("verification", "backend_rejects_rtl", blocker,
+            recommendation="check the construct before the run; see formal/reports/cdc.md")
     cdc_path = reports / "cdc.json"
     if cdc_path.is_file():
         try:
@@ -1298,6 +1520,7 @@ def write_project_views(manifest: dict[str, Any], analysis: dict[str, Any], fdoc
             "spec_points": fdoc["summary"], "features": feats,
             "targets": [{"id": t["id"], "module": t.get("module"), "properties": t.get("properties", 0),
                          "errors": t.get("errors") or [], **(t.get("run") or {}),
+                         **({"context": t["context"]} if t.get("context") else {}),
                          "backend": ((tres.get(t["id"]) or {}).get("backend") or {}).get("name")
                          or (t.get("run") or {}).get("backend")}
                         for t in targets],
@@ -1423,7 +1646,8 @@ def summary_markdown(doc: dict[str, Any], has_cdc: bool = False) -> str:
            f"- **Spec points:** {sp.get('items', 0)} (formalizable {bv.get('formalizable', 0)}, "
            f"partial {bv.get('partially_formalizable', 0)}, not formalizable {bv.get('not_formalizable', 0)})",
            f"- **Properties:** {sp.get('properties', 0)} on {sp.get('targets', 0)} target(s)"
-           + (": " + ", ".join(f"{k} {v}" for k, v in sorted(st.items())) if st else ""),
+           + (f"; results of {sum(st.values())} checks (incl. auto activation covers): "
+              + ", ".join(f"{k} {v}" for k, v in sorted(st.items())) if st else ""),
            *(_mutation_line(doc.get("mutation"))),
            f"- **Open items for owners:** {(doc.get('handoff') or {}).get('items', 0)} "
            f"({(doc.get('handoff') or {}).get('blocking', 0)} blocking), see [handoff.md](handoff.md)",
@@ -1436,7 +1660,8 @@ def summary_markdown(doc: dict[str, Any], has_cdc: bool = False) -> str:
         text = "" if str(f.get("text") or "") == f["id"] else _md(f.get("text"))[:70]
         out.append(f"| `{f['id']}` {text} | {VERDICT_LABEL.get(f['verdict'], f['verdict'])} | "
                    f"**{f.get('result')}** | {len(f.get('items') or [])} |")
-    out += ["", "## Targets", "", "| Target | Module | Properties | Backend | Overall | Statuses | Regression |",
+    out += ["", "## Targets", "", "Statuses count every check, including the auto activation covers (`ACT-*`).", "",
+            "| Target | Module | Properties | Backend | Overall | Statuses | Regression |",
             "|---|---|---:|---|---|---|---|"]
     for t in doc.get("targets") or []:
         stt = ", ".join(f"{k} {v}" for k, v in sorted((t.get("statuses") or {}).items())) or "-"
@@ -1445,8 +1670,8 @@ def summary_markdown(doc: dict[str, Any], has_cdc: bool = False) -> str:
         regs = reg.get("overall") or "-"
         if reg.get("update_refused"):
             regs += " (baseline not updated)"
-        out.append(f"| `{t['id']}` | `{t.get('module')}` | {t.get('properties', 0)} | "
-                   f"{t.get('backend') or '-'} | **{overall}** | {stt} | {regs} |")
+        out.append(f"| `{t['id']}` | `{t.get('module')}`{_context_cell(t.get('context'))} | "
+                   f"{t.get('properties', 0)} | {t.get('backend') or '-'} | **{overall}** | {stt} | {regs} |")
     att = doc.get("attention") or []
     if att:
         out += ["", "## Needs attention", "",
@@ -1546,6 +1771,26 @@ def handoff_markdown(doc: dict[str, Any]) -> str:
     return "\n".join(out)
 
 
+def _context_cell(ctx: dict[str, Any] | None) -> str:
+    """Module column suffix for a target checked inside its clocked parent."""
+    if not ctx or not ctx.get("module"):
+        return ""
+    return (f" in `{ctx['module']}` (`{ctx.get('instance')}`), clock `{ctx.get('clock')}`"
+            + (f", reset `{ctx.get('reset')}`" if ctx.get("reset") else ""))
+
+
+def _context_note(ctx: dict[str, Any]) -> str:
+    text = (f"No clock of its own: checked inside `{ctx.get('module')}`, which instantiates it as "
+            f"`{ctx.get('instance')}`, on clock `{ctx.get('clock')}` ({ctx.get('edge')}) and reset "
+            f"`{ctx.get('reset')}` of `{ctx.get('module')}`")
+    if ctx.get("why"):
+        text += f" ({_md(ctx['why'])})"
+    text += ". The portable SVA file binds the checker into that module."
+    if ctx.get("unobservable"):
+        text += " Not observable there: " + ", ".join(f"`{u}`" for u in ctx["unobservable"]) + "."
+    return text
+
+
 def _md(s: Any) -> str:
     return str(s if s is not None else "").replace("|", "\\|").replace("\n", " ")
 
@@ -1590,8 +1835,9 @@ def formalizability_markdown(doc: dict[str, Any]) -> str:
             "| Target | Module | Properties | Models | Status | Why |", "|---|---|---:|---|---|---|"]
     for t in doc.get("targets") or []:
         status = "ERROR" if t.get("errors") else "OK"
-        out.append(f"| `{t['id']}` | `{t.get('module')}` | {t.get('properties', 0)} | "
-                   f"{', '.join(t.get('models') or []) or '-'} | {status} | {_md(t.get('description'))[:120]} |")
+        out.append(f"| `{t['id']}` | `{t.get('module')}`{_context_cell(t.get('context'))} | "
+                   f"{t.get('properties', 0)} | {', '.join(t.get('models') or []) or '-'} | {status} | "
+                   f"{_md(t.get('description'))[:120]} |")
     runs = [t for t in doc.get("targets") or [] if t.get("run")]
     if runs:
         out += ["", "## Pre-review formal run (preview, not signoff)", "",
@@ -1685,6 +1931,8 @@ def catalog_markdown(doc: dict[str, Any]) -> str:
         props = [p for p in doc.get("properties") or [] if p["target"] == t["id"]]
         out += [f"## Target `{t['id']}`: `{t.get('module')}` ({len(props)} properties)", "",
                 _md(t.get("description")), ""]
+        if t.get("context"):
+            out += [_context_note(t["context"]), ""]
         models = [m for m in doc.get("models") or [] if m["target"] == t["id"]]
         if models:
             out += ["**Spec models**", "", "| Model | Width | Next state | Meaning |", "|---|---|---|---|"]
@@ -1696,7 +1944,8 @@ def catalog_markdown(doc: dict[str, Any]) -> str:
                 out += ["```systemverilog", t["model_sv"], "```", ""]
         out += ["| Property | Role | Kind | Spec point | Title | Result |", "|---|---|---|---|---|---|"]
         for p in props:
-            out.append(f"| `{p['id']}` | {p['role']} | {p['kind']} | `{p['item']}` | "
+            also = "".join(f", `{x}`" for x in p.get("also_items") or [])
+            out.append(f"| `{p['id']}` | {p['role']} | {p['kind']} | `{p['item']}`{also} | "
                        f"{_md(p.get('title'))[:90]} | {p.get('status') or '-'} |")
         out.append("")
         for p in props:
@@ -1704,6 +1953,9 @@ def catalog_markdown(doc: dict[str, Any]) -> str:
             out += [f"### `{p['id']}` — {_md(p.get('title'))}", "",
                     f"- Spec point `{p['item']}`" + (f" ({', '.join(ids)})" if ids else "")
                     + f", {p.get('source')}: \"{_md(p.get('quote'))[:300]}\""]
+            if p.get("also_items"):
+                out.append("- Also checks " + ", ".join(f"`{x}`" for x in p["also_items"])
+                           + " (they cite it in `covered_by`)")
             if p.get("status"):
                 bound = (f" (depth {p['depth']})" if p.get("depth") and p["status"] in
                          ("BMC_PASS", "NOT_REACHED_WITHIN_BOUND") else "")
@@ -1740,6 +1992,16 @@ def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out:
         for t in runnable:
             ids = {str(p.get("id")) for it in analysis.get("items") or []
                    for p in it.get("properties") or [] if str(p.get("target") or it.get("target")) == t["id"]}
+            # Generated activation covers (ACT-*) are results of their own in the summary,
+            # so they can be re-run by id too (from the last rendered harness).
+            if any(x.upper().startswith("ACT-") for x in wanted):
+                try:
+                    from fv_yosys import load_harness
+                    hman = load_manifest(target_dir(manifest, t["id"]) / "formal" / "design.json")
+                    ids |= {str(p.get("id")) for p in load_harness(hman).get("properties") or []
+                            if p.get("auto")}
+                except (FvError, OSError):
+                    pass
             if ids & wanted:
                 own[t["id"]] = sorted(ids & wanted)
         unknown = wanted - {x for v in own.values() for x in v}
@@ -1749,8 +2011,10 @@ def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out:
     else:
         own = {}
     total_jobs = max(1, int(jobs or (manifest.get("formal") or {}).get("jobs") or 1))
-    parallel = max(1, min(len(runnable), total_jobs))
-    per_target = max(1, -(-total_jobs // parallel))          # rounded up
+    # Every target starts at once and takes tool slots from one shared pool of
+    # `jobs`, so a long target uses the slots the short ones release.
+    parallel = len(runnable) if total_jobs > 1 else 1
+    per_target = total_jobs
     runnable.sort(key=lambda t: -int(t.get("properties") or 0))   # longest first
     lock = threading.Lock()
     started = time.time()
@@ -1762,7 +2026,8 @@ def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out:
 
     def one(t: dict[str, Any]) -> None:
         tman = load_manifest(target_dir(manifest, t["id"]) / "formal" / "design.json")
-        say(f"run: target {t['id']} ({t['module']}), {per_target} worker(s)")
+        say(f"run: target {t['id']} ({t['module']}), "
+            + (f"sharing {total_jobs} worker(s)" if parallel > 1 else f"{per_target} worker(s)"))
 
         def tick(r: dict[str, Any]) -> None:
             say(f"  [{int(time.time() - started):>5}s] {t['id']}: {r.get('id')} {r.get('status')}"
@@ -1783,6 +2048,10 @@ def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out:
 
     prev = os.environ.get("FV_PREVIEW_RUN")
     os.environ["FV_PREVIEW_RUN"] = "1"
+    prev_jobs = os.environ.get("FV_CONCURRENT_JOBS")
+    os.environ["FV_CONCURRENT_JOBS"] = str(total_jobs)
+    from fv_run import set_shared_slots
+    set_shared_slots(total_jobs if parallel > 1 else None)
     try:
         if parallel == 1:
             for t in runnable:
@@ -1796,7 +2065,87 @@ def run_targets(manifest: dict[str, Any], analysis: dict[str, Any], targets_out:
             os.environ.pop("FV_PREVIEW_RUN", None)
         else:
             os.environ["FV_PREVIEW_RUN"] = prev
+        set_shared_slots(None)
+        if prev_jobs is None:
+            os.environ.pop("FV_CONCURRENT_JOBS", None)
+        else:
+            os.environ["FV_CONCURRENT_JOBS"] = prev_jobs
     sys.stdout.flush()
+
+
+def refresh_cdc(manifest: dict[str, Any]) -> None:
+    """Re-run the structural clock/reset-domain analysis when the saved cdc.json is missing
+    or was built from other inputs: other RTL, design settings or another build of the RTL
+    frontend (S-022-6; after a q3aformal upgrade a kept cdc.json still carried the old
+    frontend's rejection or clock-schedule warning)."""
+    reports = Path(manifest["_paths"]["reports"])
+    try:
+        from fv_domains import analyze as analyze_domains, cdc_is_stale
+        if not cdc_is_stale(manifest, reports / "cdc.json"):
+            return
+        analyze_domains(manifest, write=True)
+    except Exception as exc:  # noqa: BLE001 - structural CDC is informative here
+        write_json(reports / "cdc.json", {"schema_version": "1.0", "error": str(exc), "crossings": []})
+
+
+def frontend_backend_blocker(manifest: dict[str, Any]) -> str:
+    """The q3aformal rejection the RTL frontend already saw, as a pre-run warning.
+
+    The frontend lowers the design top with the event-mask profile (the profile the
+    q3aformal backend uses for targets with several clocks or an asynchronous reset).
+    When that fails on an RTL construct, every such target will end ERROR; say so
+    before a run spends one tool call per property to find out.
+    """
+    path = Path(manifest["_paths"]["reports"]) / "cdc.json"
+    try:
+        cc = ((read_json(path).get("frontend") or {}).get("cross_check") or {}) if path.is_file() else {}
+    except FvError:
+        return ""
+    reason = str(cc.get("reason") or "")
+    if cc.get("status") == "DISAGREES":
+        mism = [str(m) for m in cc.get("mismatches") or []]
+        return ("q3aformal's event schedule clocks registers differently from the RTL dataflow ("
+                + "; ".join(mism[:3]) + (" ..." if len(mism) > 3 else "")
+                + "). q3aformal gives a clock net driven by a continuous assignment (e.g. "
+                "`assign w_clk = i_clk;`) its own independent event, so checks across it can "
+                "FAIL falsely: confirm every q3aformal FAIL on the SymbiYosys backend (see cdc.md)")
+    if cc.get("status") != "SKIPPED" or "could not lower" not in reason:
+        return ""
+    msg = reason.split(": ", 1)[-1][:240]
+    source = _source_line_at(manifest, msg)
+    if source:
+        msg += f"; the source there is `{source[:80]}`"
+        if re.match(r"initial\b", source):
+            # q3aformal names generate constructs here, but the construct is the initial block.
+            return ("q3aformal rejected the RTL in its event-mask profile (" + msg + "). The construct is "
+                    "an `initial` block (a simulation-time check such as `if (...) $fatal`): the event-mask "
+                    "profile rejects it, although the message names generate constructs. Targets with an "
+                    "asynchronous reset or several clocks whose modules contain it (also targets checked "
+                    "inside such a module) will end ERROR on the q3aformal backend. The same check written at elaboration time, a generate "
+                    "`if (cond) begin : g_chk $fatal(...); end` outside any procedural block, is accepted: "
+                    "ask the RTL owner for that form, choose a target below this module, or run that "
+                    "target on another backend (see cdc.md)")
+    return ("q3aformal rejected the RTL in its event-mask profile (" + msg
+            + "). Targets with an asynchronous reset or several clocks whose modules contain this "
+            "construct (also targets checked inside such a module) will end ERROR on the q3aformal backend: choose a target below the construct, "
+            "ask the RTL owner, or run that target on another backend (see cdc.md)")
+
+
+def _source_line_at(manifest: dict[str, Any], message: str) -> str:
+    """The stripped RTL line a tool diagnostic `file:line[:col]` points at, or ''."""
+    m = re.search(r"([A-Za-z0-9_.\-/]+\.s?v[h]?):(\d+)(?::\d+)?", message)
+    if not m:
+        return ""
+    name, line = Path(m.group(1)).name, int(m.group(2))
+    try:
+        from fv_common import source_files
+        files = [p for p in source_files(manifest)["sources"] if p.name == name]
+        if len(files) != 1:
+            return ""
+        lines = files[0].read_text(encoding="utf-8", errors="replace").splitlines()
+    except (FvError, OSError, KeyError):
+        return ""
+    return lines[line - 1].strip() if 0 < line <= len(lines) else ""
 
 
 def analyze(manifest: dict[str, Any], quiet: bool = False, build: bool = True,
@@ -1804,6 +2153,11 @@ def analyze(manifest: dict[str, Any], quiet: bool = False, build: bool = True,
             only: list[str] | None = None, properties: list[str] | None = None) -> dict[str, Any]:
     analysis = load(manifest)
     res, extra = validate(manifest, analysis)
+    refresh_cdc(manifest)        # the warning below must not come from another tool build
+    blocker = frontend_backend_blocker(manifest)
+    if blocker:
+        res.warn("BACKEND_CLOCK_MISMATCH" if blocker.startswith("q3aformal's event schedule")
+                 else "BACKEND_REJECTS_RTL", "design", blocker)
     targets_out: list[dict[str, Any]] = []
     if build and res.ok:
         for t in analysis.get("targets") or []:

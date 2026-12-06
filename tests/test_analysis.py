@@ -121,6 +121,52 @@ class AnalysisFlowTests(unittest.TestCase):
         mods = json.loads((self.project / "formal" / "spec" / "rtl_modules.json").read_text())
         self.assertEqual(mods["modules"][0]["module"], "counter")
 
+    def test_backend_rejection_names_the_initial_block(self) -> None:
+        # q3aformal's event-mask profile rejects an `initial` parameter check with a message
+        # about generate constructs; the warning quotes the RTL line it points at.
+        from fv_analysis import frontend_backend_blocker
+        manifest = load_manifest(self.design)
+        rtl = next(Path(p) for p in __import__("fv_common").source_files(manifest)["sources"])
+        lines = rtl.read_text().splitlines()
+        lines.insert(1, "  initial begin if (1 != 1) $fatal(1, \"bad\"); end")
+        rtl.write_text("\n".join(lines) + "\n")
+        reports = Path(manifest["_paths"]["reports"])
+        reports.mkdir(parents=True, exist_ok=True)
+        (reports / "cdc.json").write_text(json.dumps({"frontend": {"cross_check": {
+            "status": "SKIPPED",
+            "reason": "Q3AFORMAL could not lower the design with the event-mask profile: Q3A_EVENT_ERROR "
+                      f"src/{rtl.name}:2:3: T016 hierarchy slice rejects generated declarations"}}}))
+        msg = frontend_backend_blocker(manifest)
+        self.assertIn("the source there is `initial begin", msg)
+        self.assertIn("generate `if (cond)", msg)
+
+    def test_a_stale_cdc_report_is_rebuilt_before_its_warning_is_used(self) -> None:
+        # Regression (S-022-6; riscv_v2 re-check on a new q3aformal build): a kept cdc.json
+        # carried an older frontend's verdict (here a clock-schedule mismatch, which C1 caused
+        # and 30c83ebb no longer has) into every later analyze.
+        from unittest import mock
+        import fv_domains
+        from fv_analysis import frontend_backend_blocker, refresh_cdc
+        manifest = load_manifest(self.design)
+        reports = Path(manifest["_paths"]["reports"])
+        reports.mkdir(parents=True, exist_ok=True)
+        cdc = reports / "cdc.json"
+        cdc.write_text(json.dumps({"inputs_sha256": "from-an-older-build", "frontend": {"cross_check": {
+            "status": "DISAGREES", "mismatches": ["q: dataflow clock i_clk, Q3AFORMAL clock w_clk"]}}}))
+        self.assertIn("event schedule", frontend_backend_blocker(manifest))
+        refresh_cdc(manifest)
+        doc = json.loads(cdc.read_text())
+        self.assertEqual(doc.get("inputs_sha256"), fv_domains.inputs_fingerprint(manifest))
+        self.assertEqual(frontend_backend_blocker(manifest), "")
+        stamp = cdc.stat().st_mtime_ns
+        refresh_cdc(manifest)                                   # up to date: left alone
+        self.assertEqual(cdc.stat().st_mtime_ns, stamp)
+        with mock.patch("fv_tools.backend_version", return_value="another frontend build"):
+            self.assertTrue(fv_domains.cdc_is_stale(manifest, cdc))
+        rtl = next(Path(p) for p in __import__("fv_common").source_files(manifest)["sources"])
+        rtl.write_text(rtl.read_text() + "\n// edited\n")
+        self.assertTrue(fv_domains.cdc_is_stale(manifest, cdc))
+
     def test_validation_errors(self) -> None:
         doc = _analysis(self.project)
         doc["items"][0]["quote"] = "While reset is low q is zero"   # not verbatim
@@ -133,6 +179,26 @@ class AnalysisFlowTests(unittest.TestCase):
         self.assertIn("MISSING", codes)
         self.assertIn("PROPERTIES", codes)
         self.assertIn("COVERED_BY", codes)
+
+    def test_not_formalizable_with_covered_by_names_the_field(self) -> None:
+        # Regression (017 QSPI, S-017-1): the error used to say "must not carry properties".
+        doc = _analysis(self.project)
+        doc["items"][2]["covered_by"] = ["PRP-INC-01"]
+        res, _ = validate(load_manifest(self.design), doc)
+        msgs = [e["message"] for e in res.errors if e["code"] == "PROPERTIES"]
+        self.assertTrue(msgs, res.errors)
+        self.assertIn("covered_by", msgs[0])
+        self.assertNotIn("carry properties", msgs[0])
+
+    def test_item_without_kind_reports_the_error_instead_of_crashing(self) -> None:
+        # Regression (015 Timer, S-015_Timer-1): reports sorted by kind raised TypeError on None.
+        doc = _analysis(self.project)
+        del doc["items"][0]["kind"]
+        self.apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design)
+        self.assertNotIn("Traceback", err)
+        self.assertIn("ITEM_KIND", out + err)
+        self.assertNotEqual(rc, 0)
 
     def test_inventory_error_for_unanalyzed_defined_point(self) -> None:
         spec = self.project / "spec" / "spec.md"
@@ -202,6 +268,79 @@ class AnalysisFlowTests(unittest.TestCase):
         item = doc["items"][-1]
         self.assertEqual(item["_evidence"], "inventory")
         self.assertIn("never skips", item["quote"])
+
+    def _hold_items(self) -> tuple[dict, dict]:
+        hold = {"id": "SP-HOLD", "kind": "statement", "spec_ids": [], "feature": "F02",
+                "source": "L46", "quote": "When `i_inc` is 0, `q` shall hold its value on the next "
+                "rising edge of `i_clk`.", "statement": "hold", "verdict": "formalizable",
+                "reason_class": "behavioral", "reason": "q holds while increment is disabled.",
+                "target": "counter",
+                "properties": [{"id": "PRP-HOLD-01", "kind": "next", "role": "assert",
+                                "title": "q holds without increment", "trigger": "!i_inc",
+                                "expr": "q == prev(q)"},
+                               {"id": "PRP-HOLD-02", "kind": "response", "role": "assert",
+                                "title": "q holds or increments", "trigger": "i_inc == 1'b0",
+                                "response": "(q == prev(q)) || i_inc", "min_delay": 1, "max_delay": 1}]}
+        edge = {"id": "SP-EDGE", "kind": "statement", "spec_ids": [], "feature": "F02",
+                "source": "L42", "quote": "`q` shall change only on the rising edge of `i_clk`.",
+                "statement": "q changes only with an increment", "verdict": "formalizable",
+                "reason_class": "behavioral", "reason": "without an increment q keeps its value.",
+                "target": "counter",
+                "properties": [{"id": "PRP-EDGE-01", "kind": "next", "role": "assert",
+                                "title": "no change without increment", "trigger": "i_inc == 1'b0",
+                                "expr": "prev(q) == q"}]}
+        return hold, edge
+
+    def test_same_check_for_two_spec_points_is_written_once(self) -> None:
+        doc = _analysis(self.project)
+        hold, edge = self._hold_items()
+        doc["items"] += [hold, edge]
+        res, _ = validate(load_manifest(self.design), doc)
+        dups = [e for e in res.errors if e["code"] == "PROPERTY_DUPLICATE"]
+        self.assertEqual(len(dups), 1, res.errors)
+        self.assertIn("SP-EDGE", dups[0]["where"])
+        self.assertIn("PRP-EDGE-01 checks the same as PRP-HOLD-01", dups[0]["message"])
+        self.assertIn('add "PRP-HOLD-01" to `covered_by` of SP-EDGE', dups[0]["message"])
+
+        # The fix: one property, cited by both spec points.
+        edge["properties"] = []
+        edge["covered_by"] = ["PRP-HOLD-01"]
+        self.apath.write_text(json.dumps(doc, indent=2))
+        rc, out, err = _cli("analyze", "--design", self.design)
+        self.assertEqual(rc, 0, out + err)
+        self.assertNotIn("PROPERTY_DUPLICATE", out + err)
+        cat = (self.project / "formal" / "reports" / "sva_catalog.md").read_text()
+        self.assertIn("Also checks `SP-EDGE`", cat)
+        # PRP-HOLD-02 has the same trigger and the same one-cycle window as PRP-HOLD-01:
+        # one activation cover for both.
+        gen = self.project / "formal" / "targets" / "counter" / "formal" / "src" / "generated"
+        harness = json.loads((gen / "fv_manifest.json").read_text())
+        acts = [p for p in harness["properties"] if p.get("auto")]
+        hold_acts = [p for p in acts if "HOLD" in p["id"]]
+        self.assertEqual([p["id"] for p in hold_acts], ["ACT-HOLD-01"], acts)
+        by_id = {p["id"]: p for p in harness["properties"]}
+        self.assertEqual(by_id["PRP-HOLD-02"].get("activated_by"), "ACT-HOLD-01")
+        # Re-checking PRP-HOLD-02 alone also runs the cover it shares.
+        rc, out, err = _cli("analyze", "--design", self.design, "--run", "--property", "PRP-HOLD-02")
+        self.assertEqual(rc, 0, out + err)
+        res = json.loads((self.project / "formal" / "targets" / "counter" / "formal" / "results"
+                          / "formal_results.json").read_text())
+        st = {p["id"]: p for p in res["properties"]}
+        self.assertEqual(st["ACT-HOLD-01"]["status"], "COVERED")
+        self.assertEqual(st["PRP-HOLD-02"]["activation"]["status"], "WITNESSED")
+
+    def test_an_implied_property_is_a_warning(self) -> None:
+        doc = _analysis(self.project)
+        hold, _edge = self._hold_items()
+        hold["properties"] = [{"id": "PRP-HOLD-09", "kind": "always", "role": "assert",
+                               "title": "model matches while incrementing", "when": "i_inc",
+                               "expr": "m_q == q"}]
+        doc["items"].append(hold)
+        res, _ = validate(load_manifest(self.design), doc)
+        self.assertNotIn("PROPERTY_DUPLICATE", {e["code"] for e in res.errors})
+        warns = [w for w in res.warnings if w["code"] == "PROPERTY_IMPLIED"]
+        self.assertEqual(len(warns), 1, res.warnings)
+        self.assertIn("PRP-HOLD-09 is implied by PRP-INC-01", warns[0]["message"])
 
     def test_cover_only_item_and_feature_verdict(self) -> None:
         doc = _analysis(self.project)

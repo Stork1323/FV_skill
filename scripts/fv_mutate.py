@@ -19,6 +19,14 @@ Operators (one change per mutant, inside the target module only):
 * ``const_flip`` ``1'b0`` / ``1'b1``     -> the other one (outside declarations)
 * ``stuck_reg``  ``r <= expr;``        -> ``r <= r;``
 * ``stuck_out``  ``assign o_x = expr;`` -> ``assign o_x = '0;``
+* ``logic_swap`` ``a && b`` / ``a || b`` -> the other one
+* ``rel_boundary`` ``<`` / ``<=`` / ``>`` / ``>=`` -> the same comparison with or without
+  equality (never the non-blocking ``<=`` assignment, never a ``for`` header)
+* ``const_off_by_one`` the constant a comparison tests, ``x == N`` -> ``x == N-1``
+  (``N+1`` for 0; multi-bit literals and plain decimals)
+
+The last three are the classic boundary and logic errors: a check that only looks at
+"typical" values, or at one side of a boundary, lets them through.
 """
 
 from __future__ import annotations
@@ -44,7 +52,8 @@ from fv_common import (
 )
 
 MUTATION_SCHEMA_VERSION = "1.0"
-OPERATORS = ("cond_neg", "eq_flip", "arith", "const_flip", "stuck_reg", "stuck_out")
+OPERATORS = ("cond_neg", "eq_flip", "arith", "const_flip", "stuck_reg", "stuck_out",
+             "logic_swap", "rel_boundary", "const_off_by_one")
 PASSING = ("PROVEN", "BMC_PASS")
 
 
@@ -96,6 +105,45 @@ def module_span(text: str, module: str) -> tuple[int, int] | None:
     return (m.start(), m.end() + (e.end() if e else len(text) - m.end()))
 
 
+DECL_RE = re.compile(r"\s*(localparam|parameter|input|output|inout|logic|wire|reg|genvar|integer)\b")
+# The written target of a non-blocking assignment, right before its `<=`.
+NBA_LHS_RE = re.compile(r"(?:^|[;:)]|\bbegin|\belse)\s*([A-Za-z_][\w.]*(?:\s*\[[^\]]*\])*|\{[^}]*\})\s*$")
+REL_RE = re.compile(r"(?<![<>=!-])(<=|>=|<|>)(?![<>=])")
+LIT_RE = re.compile(r"(?:(\d+)\s*'\s*[sS]?([dDhHbBoO])\s*([0-9a-fA-F_]+)|(\d+))\b")
+RADIX = {"d": 10, "h": 16, "b": 2, "o": 8}
+
+
+def _line_prefix(body: str, pos: int) -> tuple[str, str]:
+    """(text of the line before `pos`, the whole line)."""
+    start = body.rfind("\n", 0, pos) + 1
+    end = body.find("\n", pos)
+    return body[start:pos], body[start: end if end >= 0 else len(body)]
+
+
+def _skip_relation(body: str, pos: int, op: str) -> bool:
+    prefix, line = _line_prefix(body, pos)
+    if DECL_RE.match(line) or re.search(r"\bfor\s*\(", prefix):
+        return True
+    return op == "<=" and bool(NBA_LHS_RE.search(prefix))
+
+
+def _off_by_one(lit: re.Match) -> str | None:
+    if lit.group(4) is not None:                       # plain decimal
+        v = int(lit.group(4))
+        return str(v - 1 if v else v + 1)
+    width, radix, digits = int(lit.group(1)), lit.group(2).lower(), lit.group(3).replace("_", "")
+    if width < 2:
+        return None                                    # const_flip covers one-bit literals
+    try:
+        v = int(digits, RADIX[radix])
+    except ValueError:
+        return None
+    nv = v - 1 if v else v + 1
+    if nv >= (1 << width):
+        return None
+    return f"{width}'d{nv}"
+
+
 def candidates(text: str, module: str) -> list[dict[str, Any]]:
     """Every mutation site of `module` in `text` (deterministic order)."""
     span = module_span(text, module)
@@ -141,6 +189,23 @@ def candidates(text: str, module: str) -> list[dict[str, Any]]:
         add("stuck_reg", m.start(4), m.end(4), lhs)
     for m in re.finditer(r"\bassign\s+(o_[\w]*)\s*=\s*([^;]+);", body):
         add("stuck_out", m.start(2), m.end(2), "'0")
+    for m in re.finditer(r"&&|\|\|", body):
+        if not DECL_RE.match(_line_prefix(body, m.start())[1]):
+            add("logic_swap", m.start(), m.end(), "||" if m.group(0) == "&&" else "&&")
+    for m in REL_RE.finditer(body):
+        op = m.group(1)
+        if _skip_relation(body, m.start(), op):
+            continue
+        add("rel_boundary", m.start(), m.end(), {"<": "<=", "<=": "<", ">": ">=", ">=": ">"}[op])
+    for m in re.finditer(r"(?<![<>=!-])(==|!=|<=|>=|<|>)(?![<>=])\s*", body):
+        if _skip_relation(body, m.start(), m.group(1)):
+            continue
+        lit = LIT_RE.match(body, m.end())
+        if not lit or (lit.end() < len(body) and re.match(r"[\w'.\[]", body[lit.end()])):
+            continue                                   # a literal, not the start of an expression
+        new = _off_by_one(lit)
+        if new is not None:
+            add("const_off_by_one", lit.start(), lit.end(), new)
     return out
 
 

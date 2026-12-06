@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -125,11 +126,13 @@ class ExpressionTests(unittest.TestCase):
                 validate_expr(expr, _interface(), v, "test")
                 self.assertFalse(v.ok)
 
-    def test_unknown_signal_warns_and_nested_history_is_rejected(self) -> None:
+    def test_unknown_signal_and_nested_history_are_rejected(self) -> None:
+        # Regression (022 APB I2S, S-022-1): the monitors see only the target's ports, so an
+        # internal name became an undriven implicit net under Yosys (vacuous PROVEN).
         v = Validation()
         validate_expr("internal_state == 1", _interface(), v, "test")
-        self.assertTrue(v.ok, [str(e) for e in v.errors])
-        self.assertTrue(any(w.code == "EXPR_INTERNAL_SIGNAL" for w in v.warnings), [str(w) for w in v.warnings])
+        self.assertFalse(v.ok)
+        self.assertTrue(any(e.code == "EXPR_INTERNAL_SIGNAL" for e in v.errors), [str(e) for e in v.errors])
         v = Validation()
         validate_expr("prev(rose(q))", _interface(), v, "test")
         self.assertFalse(v.ok)
@@ -380,12 +383,157 @@ class ContractTests(unittest.TestCase):
         self.assertFalse(v.ok)
         self.assertTrue(any(e.code.startswith("EVIDENCE") for e in v.errors), [str(e) for e in v.errors])
 
-    def test_internal_signal_is_allowed_with_warning(self) -> None:
+    def test_assume_guard_lists_only_ports(self) -> None:
+        # Regression (022 APB I2S, S-022-7): `prev` was reported as a DUT signal.
+        contract = json.loads(json.dumps(self.contract))
+        base = contract["properties"][1]
+        contract["properties"].append({
+            "id": "ASM-GUARD-01", "req": base["req"], "feature": base.get("feature"),
+            "title": "increment stays low after a wrap", "kind": "always", "role": "assume",
+            "when": "prev(q) == 4'd15 && q == 4'd0", "expr": "!i_inc", "evidence": base["evidence"]})
+        v = self._validate(contract)
+        guard = [w for w in v.warnings if w.code == "ASSUME_OUTPUT_GUARD"]
+        self.assertTrue(guard, [str(w) for w in v.warnings])
+        self.assertIn("q", guard[0].message)
+        self.assertNotIn("prev", guard[0].message)
+        self.assertNotIn("No assertion checks", guard[0].message)
+
+    def _with(self, **fields: object) -> Validation:
+        contract = json.loads(json.dumps(self.contract))
+        base = contract["properties"][1]
+        prop = {"id": "PRP-NEW-01", "req": base["req"], "feature": base.get("feature"),
+                "title": "property under test", "evidence": base["evidence"], **fields}
+        contract["properties"].append(prop)
+        return self._validate(contract)
+
+    @staticmethod
+    def _codes(v: Validation) -> set[str]:
+        return {x.code for x in list(v.errors) + list(v.warnings) if "PRP-NEW-01" in x.where}
+
+    def test_keyword_boolean_operators_are_rejected(self) -> None:
+        v = self._with(kind="always", role="assert", expr="q != 4'd0 or i_inc")
+        ops = [e for e in v.errors if e.code == "EXPR_OPERATOR"]
+        self.assertTrue(ops, [str(e) for e in v.errors])
+        self.assertIn("`||`", ops[0].message)
+
+    def test_cover_written_as_an_implication_is_flagged(self) -> None:
+        self.assertIn("COVER_IMPLICATION_SHAPE",
+                      self._codes(self._with(kind="cover", role="cover", expr="!i_inc || q == 4'd3")))
+        self.assertIn("COVER_IMPLICATION_SHAPE",
+                      self._codes(self._with(kind="cover", role="cover", when="i_inc",
+                                             expr="q == 4'd3 ? 1'b1 : q == 4'd4")))
+        self.assertNotIn("COVER_IMPLICATION_SHAPE",
+                         self._codes(self._with(kind="cover", role="cover", expr="i_inc && q == 4'd3")))
+
+    def test_cover_over_inputs_only_is_flagged(self) -> None:
+        self.assertIn("COVER_INPUT_ONLY", self._codes(self._with(kind="cover", role="cover",
+                                                                 expr="i_inc && prev(i_inc)")))
+        self.assertNotIn("COVER_INPUT_ONLY", self._codes(self._with(kind="cover", role="cover",
+                                                                    expr="i_inc && q == 4'd15")))
+
+    def test_edge_after_a_level_trigger_is_flagged(self) -> None:
+        self.assertIn("EDGE_AFTER_LEVEL_TRIGGER",
+                      self._codes(self._with(kind="next", role="assert", trigger="i_inc",
+                                             expr="rose(q[0]) || fell(q[0])")))
+        self.assertNotIn("EDGE_AFTER_LEVEL_TRIGGER",
+                         self._codes(self._with(kind="next", role="assert", trigger="rose(i_inc)",
+                                                expr="rose(q[0]) || fell(q[0])")))
+
+    def test_condition_needing_reset_active_is_never_checked(self) -> None:
+        v = self._with(kind="next", role="assert", trigger="!i_rst_n && i_inc", expr="q == 4'd0")
+        self.assertIn("PROP_RESET_DISABLED", {e.code for e in v.errors}, [str(e) for e in v.errors])
+        self.assertIn("PROP_RESET_DISABLED", {e.code for e in self._with(
+            kind="cover", role="cover", expr="i_rst_n == 1'b0 && q == 4'd0").errors})
+        for fields in ({"disable_reset": False},                    # reset cycles are sampled
+                       {"trigger": "i_inc && !i_inc"}):              # unsatisfiable, not this
+            v = self._with(**{"kind": "next", "role": "assert", "trigger": "!i_rst_n && i_inc",
+                              "expr": "q == 4'd0", **fields})
+            self.assertNotIn("PROP_RESET_DISABLED", {e.code for e in v.errors}, fields)
+
+    def test_assume_guard_on_an_unchecked_output_names_it(self) -> None:
+        contract = json.loads(json.dumps(self.contract))
+        base = contract["properties"][1]
+        contract["properties"] = [p for p in contract["properties"] if p["role"] != "assert"]
+        contract["properties"].append({
+            "id": "ASM-GUARD-02", "req": base["req"], "feature": base.get("feature"),
+            "title": "no increment at the top value", "kind": "always", "role": "assume",
+            "when": "q == 4'd15", "expr": "!i_inc", "evidence": base["evidence"]})
+        guard = [w for w in self._validate(contract).warnings if w.code == "ASSUME_OUTPUT_GUARD"]
+        self.assertTrue(guard)
+        self.assertIn("No assertion checks q", guard[0].message)
+
+    def test_internal_signal_is_rejected(self) -> None:
         contract = json.loads(json.dumps(self.contract))
         contract["properties"][1]["expr"] = "not_a_port == 0"
         v = self._validate(contract)
-        self.assertTrue(v.ok, [str(e) for e in v.errors])
-        self.assertTrue(any(w.code == "EXPR_INTERNAL_SIGNAL" for w in v.warnings), [str(w) for w in v.warnings])
+        self.assertFalse(v.ok)
+        self.assertTrue(any(e.code == "EXPR_INTERNAL_SIGNAL" for e in v.errors), [str(e) for e in v.errors])
+
+    def test_inside_is_reported_as_an_operator_not_a_signal(self) -> None:
+        contract = json.loads(json.dumps(self.contract))
+        contract["properties"][1]["expr"] = "(q inside {1'b0, 1'b1}) && (q inside {1'b1})"
+        v = self._validate(contract)
+        self.assertFalse(v.ok)
+        codes = [e.code for e in v.errors]
+        self.assertEqual(codes.count("EXPR_OPERATOR"), 1, [str(e) for e in v.errors])
+        self.assertNotIn("EXPR_INTERNAL_SIGNAL", codes)
+        self.assertIn("==", [e for e in v.errors if e.code == "EXPR_OPERATOR"][0].message)
+
+    def test_history_of_the_reset_needs_disable_reset_false(self) -> None:
+        contract = json.loads(json.dumps(self.contract))
+        contract["properties"][1].update({"kind": "next", "trigger": "!prev(i_rst_n) && i_rst_n",
+                                          "expr": "q == 4'd0"})
+        v = self._validate(contract)
+        hit = [e for e in v.errors if e.code == "PROP_RESET_HISTORY"]
+        self.assertTrue(hit, [str(e) for e in v.errors])
+        self.assertIn("disable_reset: false", hit[0].message)
+        contract["properties"][1]["disable_reset"] = False
+        v = self._validate(contract)
+        self.assertFalse([e for e in v.errors if e.code == "PROP_RESET_HISTORY"], [str(e) for e in v.errors])
+        # "was out of reset" is only redundant
+        contract["properties"][1].pop("disable_reset")
+        contract["properties"][1]["trigger"] = "prev(i_rst_n) && i_rst_n"
+        v = self._validate(contract)
+        self.assertFalse([e for e in v.errors if e.code == "PROP_RESET_HISTORY"], [str(e) for e in v.errors])
+        self.assertTrue([w for w in v.warnings if w.code == "PROP_RESET_HISTORY_CONST"])
+        # an assumption samples its history during reset: no finding
+        contract["properties"][1].update({"kind": "always", "role": "assume", "when": "!prev(i_rst_n)",
+                                          "expr": "!i_inc"})
+        contract["properties"][1].pop("trigger", None)
+        v = self._validate(contract)
+        self.assertFalse([e for e in v.errors if e.code.startswith("PROP_RESET_HISTORY")])
+        self.assertFalse([w for w in v.warnings if w.code.startswith("PROP_RESET_HISTORY")])
+
+    def test_sby_error_names_the_yosys_parse_error(self) -> None:
+        from fv_sby import _first_error
+        log = ("SBY  8:30:18 [/w/bmc] base: /r/rv32im_regfile.sv:4: ERROR: syntax error, unexpected "
+               "TOK_IMPORT, expecting '#' or '(' or ';'\n"
+               "SBY  8:30:18 [/w/bmc] base: task failed. ERROR.\n"
+               "SBY  8:30:18 [/w/bmc] DONE (ERROR, rc=16)\n")
+        msg = _first_error(log)
+        self.assertTrue(msg.startswith("/r/rv32im_regfile.sv:4: ERROR: syntax error"), msg)
+        self.assertIn("package imports", msg)
+        self.assertEqual(_first_error("SBY 1:00:00 [/w] DONE (ERROR, rc=16)\n"), "")
+
+    def test_generated_sv_refuses_implicit_nets(self) -> None:
+        # The RTL keeps implicit nets (legal Verilog); the generated files do not.
+        from fv_yosys import read_commands
+        code = "module m (input logic a, output logic y);\n  assign y = a & ghost;\nendmodule\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            rtl, mon = Path(tmp) / "rtl.v", Path(tmp) / "mon.sv"
+            rtl.write_text("module r (input a, output y);\n  assign w = a;\n  assign y = w;\nendmodule\n")
+            mon.write_text(code)
+            cmds = read_commands({}, [rtl, mon], [mon]).splitlines()
+            self.assertEqual(len(cmds), 2)
+            self.assertNotIn("-noautowire", cmds[0])
+            self.assertIn("-noautowire", cmds[1])
+            self.assertTrue(cmds[1].endswith(str(mon)))
+            if shutil.which("yosys"):
+                ok = subprocess.run(["yosys", "-q", "-p", cmds[0]], capture_output=True, text=True)
+                self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+                bad = subprocess.run(["yosys", "-q", "-p", "; ".join(cmds)], capture_output=True, text=True)
+                self.assertNotEqual(bad.returncode, 0, bad.stdout + bad.stderr)
+                self.assertIn("ghost", bad.stdout + bad.stderr)
 
     def test_partial_formalization_needs_a_limitation(self) -> None:
         contract = json.loads(json.dumps(self.contract))

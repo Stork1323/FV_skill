@@ -20,7 +20,7 @@ In the spec-analysis flow each target's contract is generated from
    the feature's main scenario. The renderer adds activation covers for
    triggers; they do not replace the feature cover.
 6. Every property cites one requirement and quotes evidence. Expressions use
-   top-level ports (preferred) or observable internal state (warning
+   the target's ports and spec models (internal state is the error
    `EXPR_INTERNAL_SIGNAL`), resolved integer parameters, and the functions
    `prev`, `rose`, `fell`, `stable`, `onehot`, `onehot0`. History functions take
    ports only.
