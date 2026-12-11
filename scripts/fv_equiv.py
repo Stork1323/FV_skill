@@ -17,6 +17,16 @@ How conditions are compared:
   operators sorted, ``a > b`` written ``b < a``, literals by value);
 * two conditions are equivalent when their truth tables over the atoms agree.
 
+Formulas are DAGs: a sub-formula used twice (the condition of ``?:``) is one
+shared object, and every walk over a formula visits each shared node once.
+``^`` on one-bit operands is a native n-ary parity node, so a long XOR chain
+(a CRC or parity reference) stays linear in size.  When the truth tables would
+be too large (more than ``MAX_ATOMS`` atoms, or more than ``MAX_TABLE_BITS``
+bits across all nodes) conditions are compared by their canonical structure
+instead, which is safe: it never calls two different conditions equal.
+``duplicates`` takes an optional deadline and raises ``CompareBudget`` when it
+passes, so a caller can skip the check instead of waiting.
+
 Atoms are treated as independent, so the check never calls two different
 conditions equivalent (it can miss an equivalence that depends on what an atom
 means, which is safe for duplicate detection).  An expression that cannot be
@@ -25,12 +35,18 @@ parsed is compared by its whitespace-free text.
 from __future__ import annotations
 
 import re
+import time
 from dataclasses import dataclass, field
 from typing import Any
 
 from fv_contract import tokenize
 
 MAX_ATOMS = 20          # truth tables up to 2**20 rows (bit-parallel, fast)
+MAX_TABLE_BITS = 1 << 28   # nodes x rows: about 32 MiB of truth tables per comparison
+
+
+class CompareBudget(Exception):
+    """The comparison ran past its deadline."""
 
 ASSOC = {"&&", "||", "&", "|", "^", "+", "*"}
 COMMUTATIVE = ASSOC | {"~^", "==", "!=", "===", "!=="}
@@ -304,7 +320,7 @@ def _is_num(node: tuple, value: int) -> bool:
     return node[0] == "num" and node[1] == value
 
 
-# Formulas: ("var", atom) | ("const", bool) | ("not", f) | ("and", fs) | ("or", fs)
+# Formulas: ("var", atom) | ("const", bool) | ("not", f) | ("and", fs) | ("or", fs) | ("xor", fs)
 TRUE = ("const", True)
 FALSE = ("const", False)
 
@@ -335,8 +351,30 @@ def _or(*fs: tuple) -> tuple:
     return fs[0] if len(fs) == 1 else ("or", fs)
 
 
-def _xor(a: tuple, b: tuple) -> tuple:
-    return _or(_and(a, _not(b)), _and(_not(a), b))
+def _xor(*fs: tuple) -> tuple:
+    """Parity of the operands as one flat node (never expanded to and/or: that doubles
+    the formula per operand)."""
+    neg = False
+    out: list[tuple] = []
+    for f in fs:
+        if f[0] == "not":               # !a ^ b  is  !(a ^ b)
+            neg, f = not neg, f[1]
+        if f[0] == "const":
+            neg ^= bool(f[1])
+        elif f[0] == "xor":
+            out.extend(f[1])
+        else:
+            out.append(f)
+    odd: dict[tuple, int] = {}          # a ^ a  is  0 (atoms only: cheap to compare)
+    rest: list[tuple] = []
+    for f in out:
+        if f[0] == "var":
+            odd[f] = odd.get(f, 0) ^ 1
+        else:
+            rest.append(f)
+    out = [f for f, n in odd.items() if n] + rest
+    r = FALSE if not out else out[0] if len(out) == 1 else ("xor", tuple(out))
+    return _not(r) if neg else r
 
 
 class _Booleanizer:
@@ -395,14 +433,28 @@ class _Booleanizer:
 
 # -- truth tables (bit-parallel) ------------------------------------------------------------------------
 
+def _walk(*roots: tuple) -> list[tuple]:
+    """Every distinct node reachable from the roots, children before parents (each
+    shared node once; iterative, so deep formulas do not hit the recursion limit)."""
+    seen: set[int] = set()
+    order: list[tuple] = []
+    stack: list[tuple[tuple, bool]] = [(r, False) for r in reversed(roots)]
+    while stack:
+        f, done = stack.pop()
+        if done:
+            order.append(f)
+            continue
+        if id(f) in seen:
+            continue
+        seen.add(id(f))
+        stack.append((f, True))
+        kids = (f[1],) if f[0] == "not" else f[1] if f[0] in ("and", "or", "xor") else ()
+        stack.extend((g, False) for g in kids if id(g) not in seen)
+    return order
+
+
 def _atoms(f: tuple, out: set[str]) -> set[str]:
-    if f[0] == "var":
-        out.add(f[1])
-    elif f[0] == "not":
-        _atoms(f[1], out)
-    elif f[0] in ("and", "or"):
-        for g in f[1]:
-            _atoms(g, out)
+    out.update(g[1] for g in _walk(f) if g[0] == "var")
     return out
 
 
@@ -418,46 +470,63 @@ def _pattern(i: int, n: int) -> int:
     return p
 
 
-def _table(f: tuple, var: dict[str, int], mask: int) -> int:
-    k = f[0]
-    if k == "const":
-        return mask if f[1] else 0
-    if k == "var":
-        return var[f[1]]
-    if k == "not":
-        return mask & ~_table(f[1], var, mask)
-    if k == "and":
-        r = mask
-        for g in f[1]:
-            r &= _table(g, var, mask)
-        return r
-    r = 0
-    for g in f[1]:
-        r |= _table(g, var, mask)
-    return r
+def _tables(nodes: list[tuple], var: dict[str, int], mask: int) -> dict[int, int]:
+    """Truth table of every node (children first), keyed by id(node)."""
+    t: dict[int, int] = {}
+    for f in nodes:
+        k = f[0]
+        if k == "const":
+            r = mask if f[1] else 0
+        elif k == "var":
+            r = var[f[1]]
+        elif k == "not":
+            r = mask & ~t[id(f[1])]
+        elif k == "and":
+            r = mask
+            for g in f[1]:
+                r &= t[id(g)]
+        elif k == "or":
+            r = 0
+            for g in f[1]:
+                r |= t[id(g)]
+        else:
+            r = 0
+            for g in f[1]:
+                r ^= t[id(g)]
+        t[id(f)] = r
+    return t
 
 
-def _text(f: tuple) -> str:
-    k = f[0]
-    if k == "const":
-        return "1" if f[1] else "0"
-    if k == "var":
-        return f[1]
-    if k == "not":
-        return "!" + _text(f[1])
-    return "(" + ("&&" if k == "and" else "||").join(sorted(_text(g) for g in f[1])) + ")"
+def _keys(nodes: list[tuple]) -> dict[int, int]:
+    """Canonical structure of every node (children first) as a small integer: equal keys
+    mean the same formula up to the order of and/or/xor operands."""
+    intern: dict[tuple, int] = {}
+    key: dict[int, int] = {}
+    for f in nodes:
+        k = f[0]
+        if k in ("var", "const"):
+            sig: tuple = f
+        elif k == "not":
+            sig = ("not", key[id(f[1])])
+        else:
+            sig = (k, tuple(sorted(key[id(g)] for g in f[1])))
+        key[id(f)] = intern.setdefault(sig, len(intern))
+    return key
 
 
 def _compare(fa: tuple, fb: tuple) -> tuple[bool, bool]:
     """(a implies b, b implies a)."""
-    names = sorted(_atoms(fa, set()) | _atoms(fb, set()))
-    if len(names) > MAX_ATOMS:
-        same = _text(fa) == _text(fb)
-        return same, same
+    nodes = _walk(fa, fb)
+    names = sorted({f[1] for f in nodes if f[0] == "var"})
     n = len(names)
+    if n > MAX_ATOMS or len(nodes) << n > MAX_TABLE_BITS:
+        key = _keys(nodes)
+        same = key[id(fa)] == key[id(fb)]
+        return same, same
     mask = (1 << (1 << n)) - 1
     var = {name: _pattern(i, n) for i, name in enumerate(names)}
-    ta, tb = _table(fa, var, mask), _table(fb, var, mask)
+    t = _tables(nodes, var, mask)
+    ta, tb = t[id(fa)], t[id(fb)]
     return (ta & ~tb & mask) == 0, (tb & ~ta & mask) == 0
 
 
@@ -576,16 +645,24 @@ def claim(prop: dict[str, Any], ports: dict[str, dict[str, Any]] | None = None,
 
 
 def duplicates(props: list[dict[str, Any]], ports: dict[str, dict[str, Any]] | None = None,
-               default_clock: str | None = None, default_reset: str | None = None
-               ) -> list[tuple[dict[str, Any], dict[str, Any]]]:
-    """(duplicate, first property with the same claim) pairs, in input order."""
+               default_clock: str | None = None, default_reset: str | None = None,
+               deadline: float | None = None) -> list[tuple[dict[str, Any], dict[str, Any]]]:
+    """(duplicate, first property with the same claim) pairs, in input order.
+
+    `deadline` (a time.monotonic() value): raise CompareBudget once it has passed."""
     seen: list[tuple[Claim, dict[str, Any]]] = []
     out: list[tuple[dict[str, Any], dict[str, Any]]] = []
+
+    def same(cq: Claim, c: Claim) -> bool:
+        if deadline is not None and time.monotonic() > deadline:
+            raise CompareBudget()
+        return cq.same(c)
+
     for p in props:
         c = claim(p, ports, default_clock, default_reset)
         if c is None:
             continue
-        hit = next((q for cq, q in seen if cq.same(c)), None)
+        hit = next((q for cq, q in seen if same(cq, c)), None)
         if hit is not None:
             out.append((p, hit))
         else:

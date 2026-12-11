@@ -342,6 +342,22 @@ class AnalysisFlowTests(unittest.TestCase):
         self.assertEqual(len(warns), 1, res.warnings)
         self.assertIn("PRP-HOLD-09 is implied by PRP-INC-01", warns[0]["message"])
 
+    def test_overlap_check_stops_at_its_budget(self) -> None:
+        import fv_analysis
+        doc = _analysis(self.project)
+        hold, edge = self._hold_items()
+        doc["items"] += [hold, edge]
+        old = fv_analysis.OVERLAP_BUDGET_S
+        fv_analysis.OVERLAP_BUDGET_S = -1.0
+        try:
+            res, _ = validate(load_manifest(self.design), doc)
+        finally:
+            fv_analysis.OVERLAP_BUDGET_S = old
+        self.assertNotIn("PROPERTY_DUPLICATE", {e["code"] for e in res.errors})
+        warns = [w for w in res.warnings if w["code"] == "PROPERTY_OVERLAP_SKIPPED"]
+        self.assertEqual(len(warns), 1, res.warnings)
+        self.assertIn("target 'counter'", warns[0]["message"])
+
     def test_cover_only_item_and_feature_verdict(self) -> None:
         doc = _analysis(self.project)
         # a partially formalizable item whose only property is a cover is a reachability slice

@@ -33,6 +33,7 @@ Validation codes:
 | `PROPERTY_TARGET` / `TARGET` | an unknown target, or a module not in the RTL |
 | `PROPERTY_DUPLICATE` | two properties of one target check the same thing: same role, clock, reset handling and timing, and logically equivalent conditions (`!a \|\| b` is `a \|-> b`; operand order, redundant parentheses, `x == 1'b0` versus `!x` do not matter). Keep one and list it in the other item's `covered_by` |
 | `PROPERTY_IMPLIED` | warning: an `always` property is implied by another one on the same target (whenever the stronger holds, it holds). Keep it only if its spec point needs a failure of its own; otherwise cite the stronger one in `covered_by` |
+| `PROPERTY_OVERLAP_SKIPPED` | warning: the duplicate/implied-property check of one target ran past its time budget (30 s) and was stopped; duplicates on that target may be unreported. One-bit `^` chains (CRC, parity) are compared as parity and do not cause this |
 | `BLACKBOX` | the target instantiates modules with no RTL; add models to `rtl.sources` or `formal.allow_blackboxes` |
 | `TARGET_CONTEXT` | a target checked inside its parent cannot be placed: the module has several instances (name `context.instance`), touches registers of several parent clocks (name `clock`), has no clocked ancestor, sets `parameters`, or the parent's source cannot be copied (instance in a generate loop, positional connections) |
 | `FINDING` | a malformed findings entry |

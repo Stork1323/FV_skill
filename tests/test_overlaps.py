@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import sys
+import time
 import unittest
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SKILL / "scripts"))
 
-from fv_equiv import claim, condition, duplicates, implication_shaped  # noqa: E402
+import fv_equiv  # noqa: E402
+from fv_equiv import CompareBudget, claim, condition, duplicates, implication_shaped  # noqa: E402
 from fv_render import activation_covers  # noqa: E402
 
 PORTS = {
@@ -73,6 +75,56 @@ class ConditionTests(unittest.TestCase):
     def test_unparsable_expressions_compare_by_text(self) -> None:
         self.assertTrue(condition("$countones(x) == 1").same(condition("$countones( x )==1")))
         self.assertFalse(condition("$countones(x) == 1").same(condition("$countones(y) == 1")))
+
+
+class ParityTests(unittest.TestCase):
+    """A chain of one-bit XORs (CRC/parity references) stays linear in size."""
+    PORTS = {"x": {"width": 32}, "y": {"width": 1}, "z": {"width": 1},
+             "a": {"width": 1}, "b": {"width": 1}, "c": {"width": 1}}
+
+    def same(self, a: str, b: str) -> bool:
+        return condition(a, ports=self.PORTS).same(condition(b, ports=self.PORTS))
+
+    @staticmethod
+    def parity(y: str, idx) -> dict:
+        return {"id": f"P{y}", "kind": "always", "role": "assert",
+                "expr": f"{y} == (" + " ^ ".join(f"x[{i}]" for i in idx) + ")"}
+
+    def test_parity_meaning(self) -> None:
+        for a, b in [("a ^ b ^ c", "c ^ (b ^ a)"),
+                     ("a ^ b ^ a", "b"),
+                     ("!a ^ b", "!(a ^ b)"),
+                     ("a ^ 1'b1", "!a"),
+                     ("y == (a ^ b)", "(y ^ a) == b"),
+                     ("(a ^ b) && c", "c && (a != b)")]:
+            with self.subTest(a=a, b=b):
+                self.assertTrue(self.same(a, b))
+        for a, b in [("a ^ b", "a ^ c"), ("a ^ b ^ c", "a ^ b"), ("a ^ b", "a || b")]:
+            with self.subTest(a=a, b=b):
+                self.assertFalse(self.same(a, b))
+
+    def test_long_xor_chains_do_not_blow_up(self) -> None:
+        for n in (18, 32):
+            t = time.monotonic()
+            dup = duplicates([self.parity("y", range(n)), self.parity("z", range(n))], self.PORTS)
+            self.assertEqual(dup, [])
+            dup = duplicates([self.parity("y", range(n)), self.parity("y", reversed(range(n)))],
+                             self.PORTS)
+            self.assertEqual(len(dup), 1, n)
+            self.assertLess(time.monotonic() - t, 2.0, n)
+
+    def test_large_formulas_fall_back_to_structure(self) -> None:
+        # More atoms than truth tables allow: equal structure is still found, a different
+        # chain is never called equal.
+        self.assertTrue(self.same(" ^ ".join(f"x[{i}]" for i in range(24)),
+                                  " ^ ".join(f"x[{i}]" for i in reversed(range(24)))))
+        self.assertFalse(self.same(" ^ ".join(f"x[{i}]" for i in range(24)),
+                                   " ^ ".join(f"x[{i}]" for i in range(1, 25))))
+
+    def test_deadline(self) -> None:
+        props = [self.parity("y", range(4)), self.parity("z", range(4))]
+        with self.assertRaises(CompareBudget):
+            duplicates(props, self.PORTS, deadline=time.monotonic() - 1)
 
 
 class CoverShapeTests(unittest.TestCase):

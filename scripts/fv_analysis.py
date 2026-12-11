@@ -295,6 +295,9 @@ def _target_signal(t: dict[str, Any], key: str) -> str | None:
     return str(v) if v else None
 
 
+OVERLAP_BUDGET_S = 30.0    # per target: duplicate and implied-property checks together
+
+
 def _check_overlaps(manifest: dict[str, Any], tids: dict[str, dict[str, Any]],
                     checks: list[tuple[str, str, dict[str, Any], str]], res: Result) -> None:
     """One behaviour, one property: properties of one target that check the same thing.
@@ -304,7 +307,8 @@ def _check_overlaps(manifest: dict[str, Any], tids: dict[str, dict[str, Any]],
     `always` property implied by another one is a warning: it only adds a failure of its
     own. The fix is `covered_by`, which lets several spec points cite one property.
     """
-    from fv_equiv import claim, duplicates
+    import time
+    from fv_equiv import CompareBudget, claim, duplicates
 
     ports_by_module = _inventory_ports(manifest)
     where = {id(p): (w, iid) for w, iid, p, _t in checks}
@@ -319,8 +323,18 @@ def _check_overlaps(manifest: dict[str, Any], tids: dict[str, dict[str, Any]],
             for name, q in (ports_by_module.get(str(ctx_mod)) or {}).items() if ctx_mod else ():
                 ports.setdefault(name, q)
         clk, rst = _target_signal(t, "clock"), _target_signal(t, "reset")
+        deadline = time.monotonic() + OVERLAP_BUDGET_S
+
+        def skipped(stage: str) -> None:
+            res.warn("PROPERTY_OVERLAP_SKIPPED", f"targets.{tid}",
+                     f"the {stage} check of target {tid!r} was stopped after {OVERLAP_BUDGET_S:g} s "
+                     f"({len(props)} properties); duplicate or implied properties on this target "
+                     "may be unreported. Review them by hand, or split very large conditions")
         try:
-            dups = duplicates(props, ports, clk, rst)
+            dups = duplicates(props, ports, clk, rst, deadline=deadline)
+        except CompareBudget:
+            skipped("duplicate-property")
+            continue
         except Exception:    # never let the comparison hide the other validation results
             continue
         dup_ids = set()
@@ -345,10 +359,17 @@ def _check_overlaps(manifest: dict[str, Any], tids: dict[str, dict[str, Any]],
             c = claim(p, ports, clk, rst)
             if c is not None and c.conditions and c.conditions[0].formula is not None:
                 alw.append((p, c))
+        out_of_time = False
         for i, (p, c) in enumerate(alw):
+            if out_of_time:
+                break
             for q, d in alw[i + 1:]:
                 if c.key != d.key:
                     continue
+                if time.monotonic() > deadline:
+                    skipped("implied-property")
+                    out_of_time = True
+                    break
                 if c.conditions[0].implies(d.conditions[0]):
                     strong, weak = p, q
                 elif d.conditions[0].implies(c.conditions[0]):
